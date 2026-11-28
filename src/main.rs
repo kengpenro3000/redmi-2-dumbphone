@@ -268,6 +268,11 @@ struct ff_effect {
     u: [u64; 4],
 }
 
+#[inline]
+fn is_vibration_preset(v: u8) -> bool {
+    matches!(v, 20 | 35 | 50 | 75 | 100)
+}
+
 struct Vibrator {
     fd: Option<libc::c_int>,
     effect_id: i16,
@@ -382,16 +387,38 @@ impl Vibrator {
         }
     }
 
+    fn test_pulse(&mut self, strength_pct: u8) {
+        if strength_pct == 0 {
+            return;
+        }
+        // Scaled duration: at 20% -> 24ms, 35% -> 30ms, 50% -> 37ms, 75% -> 47ms, 100% -> 58ms
+        let dur = 16 + ((strength_pct as u32 * 42) / 100) as u16;
+        self.pulse(dur, strength_pct);
+    }
+
     fn pulse_scaled(&mut self, duration_ms: u16, base_pct: u8, global_strength: u8) {
         if global_strength == 0 {
             return;
         }
-        let eff = if global_strength == 35 {
-            base_pct
+        if global_strength == 35 {
+            self.pulse(duration_ms, base_pct);
+            return;
+        }
+
+        let (eff_dur, eff_pct) = if global_strength < 35 {
+            let dur = ((duration_ms as u32 * (global_strength as u32 + 35)) / 70).max(8) as u16;
+            let pct = ((base_pct as u32 * global_strength as u32) / 35).max(1) as u8;
+            (dur, pct)
         } else {
-            ((base_pct as u32 * global_strength as u32) / 35).clamp(1, 100) as u8
+            // Scale from 35 -> 100:
+            // At 100%, eff_dur scales up to +130%, and eff_pct reaches 100%
+            let extra = (global_strength - 35) as u32; // 0..=65
+            let dur = duration_ms + ((duration_ms as u32 * extra * 13) / (65 * 10)) as u16;
+            let pct = (base_pct as u32 + ((100 - base_pct as u32) * extra) / 65).min(100) as u8;
+            (dur, pct)
         };
-        self.pulse(duration_ms, eff);
+
+        self.pulse(eff_dur, eff_pct);
     }
 }
 
@@ -576,25 +603,29 @@ fn spawn_input_listener(
                                     if ev.value == 1 || ev.value == 2 {
                                         let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
                                         if cur_scr == ScreenState::Settings {
-                                            // In Settings screen: volume buttons adjust vibration strength
+                                            // In Settings screen: volume buttons adjust vibration strength (test pulse on presets only)
                                             if ev.code == 115 {
-                                                let new_v = if let Ok(mut c) = config.write() {
+                                                let (new_v, is_preset) = if let Ok(mut c) = config.write() {
                                                     c.vibration_strength = (c.vibration_strength + 5).min(100);
                                                     c.save();
-                                                    c.vibration_strength
-                                                } else { 35 };
-                                                if let Ok(mut v) = vib.lock() {
-                                                    v.pulse(18, new_v);
+                                                    (c.vibration_strength, is_vibration_preset(c.vibration_strength))
+                                                } else { (35, false) };
+                                                if is_preset {
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.test_pulse(new_v);
+                                                    }
                                                 }
                                                 changed = true;
                                             } else if ev.code == 114 {
-                                                let new_v = if let Ok(mut c) = config.write() {
+                                                let (new_v, is_preset) = if let Ok(mut c) = config.write() {
                                                     c.vibration_strength = c.vibration_strength.saturating_sub(5);
                                                     c.save();
-                                                    c.vibration_strength
-                                                } else { 35 };
-                                                if let Ok(mut v) = vib.lock() {
-                                                    v.pulse(18, new_v);
+                                                    (c.vibration_strength, is_vibration_preset(c.vibration_strength))
+                                                } else { (35, false) };
+                                                if is_preset {
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.test_pulse(new_v);
+                                                    }
                                                 }
                                                 changed = true;
                                             }
@@ -776,16 +807,16 @@ fn spawn_input_listener(
                                                     // Settings screen interaction
                                                     if cur_y >= 180 && cur_y <= 320 {
                                                         // 1. Vibration control: [-] [████ 35%] [+]
-                                                        let new_v = if let Ok(mut c) = config.write() {
-                                                            if cur_x < 240 {
+                                                        let (new_v, should_pulse) = if let Ok(mut c) = config.write() {
+                                                            let (target_v, is_button) = if cur_x < 240 {
                                                                 // [-] button
-                                                                c.vibration_strength = c.vibration_strength.saturating_sub(5);
+                                                                (c.vibration_strength.saturating_sub(5), true)
                                                             } else if cur_x > 480 {
                                                                 // [+] button
-                                                                c.vibration_strength = (c.vibration_strength + 5).min(100);
+                                                                ((c.vibration_strength + 5).min(100), true)
                                                             } else {
                                                                 // Center tap: cycle presets 0 -> 20 -> 35 -> 50 -> 75 -> 100 -> 0
-                                                                c.vibration_strength = match c.vibration_strength {
+                                                                let next_p = match c.vibration_strength {
                                                                     0..=10 => 20,
                                                                     11..=25 => 35,
                                                                     26..=40 => 50,
@@ -793,14 +824,23 @@ fn spawn_input_listener(
                                                                     61..=85 => 100,
                                                                     _ => 0,
                                                                 };
-                                                            }
+                                                                (next_p, false)
+                                                            };
+                                                            c.vibration_strength = target_v;
                                                             c.save();
-                                                            c.vibration_strength
+                                                            let pulse = if is_button {
+                                                                is_vibration_preset(c.vibration_strength)
+                                                            } else {
+                                                                c.vibration_strength > 0
+                                                            };
+                                                            (c.vibration_strength, pulse)
                                                         } else {
-                                                            35
+                                                            (35, false)
                                                         };
-                                                        if let Ok(mut v) = vib.lock() {
-                                                            v.pulse(18, new_v); // Immediate feedback pulse at the exact new strength!
+                                                        if should_pulse {
+                                                            if let Ok(mut v) = vib.lock() {
+                                                                v.test_pulse(new_v);
+                                                            }
                                                         }
                                                         changed = true;
                                                     } else if cur_y > 320 && cur_y <= 440 {
@@ -1176,13 +1216,15 @@ fn check_stdin_keys(
                             }
                             return StdinAction::Redraw;
                         } else if c == b'+' || c == b'=' {
-                            let new_v = if let Ok(mut cfg) = config.write() {
+                            let (new_v, is_preset) = if let Ok(mut cfg) = config.write() {
                                 cfg.vibration_strength = (cfg.vibration_strength + 5).min(100);
                                 cfg.save();
-                                cfg.vibration_strength
-                            } else { 35 };
-                            if let Ok(mut v) = vib.lock() {
-                                v.pulse(18, new_v);
+                                (cfg.vibration_strength, is_vibration_preset(cfg.vibration_strength))
+                            } else { (35, false) };
+                            if is_preset {
+                                if let Ok(mut v) = vib.lock() {
+                                    v.test_pulse(new_v);
+                                }
                             }
                             let (lock, cvar) = &**wakeup;
                             if let Ok(mut flag) = lock.lock() {
@@ -1191,13 +1233,15 @@ fn check_stdin_keys(
                             }
                             return StdinAction::Redraw;
                         } else if c == b'-' || c == b'_' {
-                            let new_v = if let Ok(mut cfg) = config.write() {
+                            let (new_v, is_preset) = if let Ok(mut cfg) = config.write() {
                                 cfg.vibration_strength = cfg.vibration_strength.saturating_sub(5);
                                 cfg.save();
-                                cfg.vibration_strength
-                            } else { 35 };
-                            if let Ok(mut v) = vib.lock() {
-                                v.pulse(18, new_v);
+                                (cfg.vibration_strength, is_vibration_preset(cfg.vibration_strength))
+                            } else { (35, false) };
+                            if is_preset {
+                                if let Ok(mut v) = vib.lock() {
+                                    v.test_pulse(new_v);
+                                }
                             }
                             let (lock, cvar) = &**wakeup;
                             if let Ok(mut flag) = lock.lock() {
@@ -1722,7 +1766,7 @@ fn render_settings(
     );
 
     // Line 8: Hint for vibration
-    let _ = writeln!(buf, "   \x1b[2;37m(Тап [−]/[+] меняет силу; центр — тест)\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, "   \x1b[2;37m(Пресеты: 20, 35, 50, 75, 100% | Центр: тест)\x1b[0m\x1b[K\r");
 
     // Line 9: Gap
     let _ = writeln!(buf, "\x1b[K\r");
