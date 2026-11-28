@@ -401,8 +401,8 @@ impl Vibrator {
         if strength_pct == 0 {
             return;
         }
-        // Slightly softer and crisper than the old 55ms: 42ms at full power
-        self.pulse(42, 100);
+        // Duration kept at 42ms, magnitude softened to 75%
+        self.pulse(42, 75);
     }
 
     fn pulse_scaled(&mut self, duration_ms: u16, _base_pct: u8, global_strength: u8) {
@@ -411,17 +411,16 @@ impl Vibrator {
         }
 
         // Calibrated tactile feedback for Redmi 2 ERM motor:
-        // Always 100% PWM so the motor immediately overcomes rotor static friction.
-        // Duration tuned to feel crisp and distinct without prolonged buzzing:
+        // Duration kept unchanged (40ms tap, 44ms nav), magnitude softened to 75%
         let dur = if duration_ms <= 26 {
-            40 // Standard touchscreen tap feedback: crisp and clear
+            40 // Standard touchscreen tap feedback
         } else if duration_ms <= 30 {
-            44 // Navigation & capacitive buttons: solid tactile click
+            44 // Navigation & capacitive buttons
         } else {
             duration_ms.min(55)
         };
 
-        self.pulse(dur, 100);
+        self.pulse(dur, 75);
     }
 }
 
