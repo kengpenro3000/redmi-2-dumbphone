@@ -528,6 +528,7 @@ fn spawn_input_listener(
         let mut new_touch_started = false;
         let mut last_touch_action = std::time::Instant::now();
         let mut last_touch_time = std::time::Instant::now();
+        let mut prev_screen = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
 
         loop {
             let ret = unsafe {
@@ -655,14 +656,19 @@ fn spawn_input_listener(
                                             }
                                         }
                                     }
-                                    // Discrete KEY_MENU (139) / KEY_APPSELECT (580)
+                                    // Discrete KEY_MENU (139) / KEY_APPSELECT (580) -> switch to previous opened page (Android style)
                                     else if ev.code == 139 || ev.code == 580 || ev.code == 217 {
                                         let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
-                                        let next_scr = match cur_scr {
-                                            ScreenState::Screensaver => ScreenState::Menu,
-                                            ScreenState::Menu => ScreenState::Screensaver,
-                                            ScreenState::Settings => ScreenState::Menu,
+                                        let next_scr = if prev_screen != cur_scr {
+                                            prev_screen
+                                        } else {
+                                            match cur_scr {
+                                                ScreenState::Screensaver => ScreenState::Menu,
+                                                ScreenState::Menu => ScreenState::Screensaver,
+                                                ScreenState::Settings => ScreenState::Menu,
+                                            }
                                         };
+                                        prev_screen = cur_scr;
                                         if let Ok(mut s) = screen.write() {
                                             *s = next_scr;
                                         }
@@ -672,8 +678,24 @@ fn spawn_input_listener(
                                         }
                                         changed = true;
                                     }
-                                    // Discrete KEY_BACK (158) / KEY_HOMEPAGE (172)
-                                    else if ev.code == 158 || ev.code == 172 {
+                                    // Discrete KEY_HOMEPAGE (172) -> open default startup screen
+                                    else if ev.code == 172 {
+                                        let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
+                                        let default_scr = if let Ok(c) = config.read() { c.initial_screen } else { ScreenState::Screensaver };
+                                        if cur_scr != default_scr {
+                                            prev_screen = cur_scr;
+                                            if let Ok(mut s) = screen.write() {
+                                                *s = default_scr;
+                                            }
+                                            changed = true;
+                                        }
+                                        let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+                                        if let Ok(mut v) = vib.lock() {
+                                            v.pulse_scaled(30, 35, global_v);
+                                        }
+                                    }
+                                    // Discrete KEY_BACK (158)
+                                    else if ev.code == 158 {
                                         let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
                                         let next_scr = match cur_scr {
                                             ScreenState::Settings => ScreenState::Menu,
@@ -681,6 +703,7 @@ fn spawn_input_listener(
                                             ScreenState::Screensaver => ScreenState::Screensaver,
                                         };
                                         if cur_scr != next_scr {
+                                            prev_screen = cur_scr;
                                             if let Ok(mut s) = screen.write() {
                                                 *s = next_scr;
                                             }
@@ -726,12 +749,17 @@ fn spawn_input_listener(
                                             // Redmi 2 Bottom Capacitive Buttons area (Y >= 1300, hardware sends Y = 1344)
                                             if cur_y >= 1300 {
                                                 if cur_x < 260 {
-                                                    // Capacitive [MENU] button (Left, center X = 160)
-                                                    let next_scr = match cur_scr {
-                                                        ScreenState::Screensaver => ScreenState::Menu,
-                                                        ScreenState::Menu => ScreenState::Screensaver,
-                                                        ScreenState::Settings => ScreenState::Menu,
+                                                    // Capacitive [MENU] button (Left, center X = 160) -> switch to previous opened page (Android style)
+                                                    let next_scr = if prev_screen != cur_scr {
+                                                        prev_screen
+                                                    } else {
+                                                        match cur_scr {
+                                                            ScreenState::Screensaver => ScreenState::Menu,
+                                                            ScreenState::Menu => ScreenState::Screensaver,
+                                                            ScreenState::Settings => ScreenState::Menu,
+                                                        }
                                                     };
+                                                    prev_screen = cur_scr;
                                                     if let Ok(mut s) = screen.write() {
                                                         *s = next_scr;
                                                     }
@@ -740,10 +768,12 @@ fn spawn_input_listener(
                                                     }
                                                     changed = true;
                                                 } else if cur_x <= 460 {
-                                                    // Capacitive [HOME] button (Center, center X = 360)
-                                                    if cur_scr != ScreenState::Screensaver {
+                                                    // Capacitive [HOME] button (Center, center X = 360) -> navigate to default startup screen
+                                                    let default_scr = if let Ok(c) = config.read() { c.initial_screen } else { ScreenState::Screensaver };
+                                                    if cur_scr != default_scr {
+                                                        prev_screen = cur_scr;
                                                         if let Ok(mut s) = screen.write() {
-                                                            *s = ScreenState::Screensaver;
+                                                            *s = default_scr;
                                                         }
                                                         changed = true;
                                                     }
@@ -758,6 +788,7 @@ fn spawn_input_listener(
                                                         ScreenState::Screensaver => ScreenState::Screensaver,
                                                     };
                                                     if cur_scr != next_scr {
+                                                        prev_screen = cur_scr;
                                                         if let Ok(mut s) = screen.write() {
                                                             *s = next_scr;
                                                         }
@@ -772,6 +803,7 @@ fn spawn_input_listener(
                                             else if cur_y <= 1280 {
                                                 if cur_scr == ScreenState::Screensaver {
                                                     // Tapping anywhere on screensaver opens Menu with tactile feedback
+                                                    prev_screen = ScreenState::Screensaver;
                                                     if let Ok(mut s) = screen.write() {
                                                         *s = ScreenState::Menu;
                                                     }
@@ -796,12 +828,14 @@ fn spawn_input_listener(
 
                                                     match tile_func {
                                                         TileFunction::Screensaver => {
+                                                            prev_screen = ScreenState::Menu;
                                                             if let Ok(mut s) = screen.write() {
                                                                 *s = ScreenState::Screensaver;
                                                             }
                                                             changed = true;
                                                         }
                                                         TileFunction::Settings => {
+                                                            prev_screen = ScreenState::Menu;
                                                             if let Ok(mut s) = screen.write() {
                                                                 *s = ScreenState::Settings;
                                                             }
@@ -868,6 +902,7 @@ fn spawn_input_listener(
                                                         changed = true;
                                                     } else if cur_y > 880 && cur_y <= 1280 {
                                                         // 4. [ ← Сохранить и в Меню ] button
+                                                        prev_screen = ScreenState::Settings;
                                                         if let Ok(mut s) = screen.write() {
                                                             *s = ScreenState::Menu;
                                                         }
@@ -1297,6 +1332,20 @@ fn check_stdin_keys(
                             };
                             if let Ok(mut s) = screen.write() {
                                 *s = next;
+                            }
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse_scaled(30, 35, global_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
+                        } else if c == b'h' || c == b'H' {
+                            let default_scr = if let Ok(cfg) = config.read() { cfg.initial_screen } else { ScreenState::Screensaver };
+                            if let Ok(mut s) = screen.write() {
+                                *s = default_scr;
                             }
                             if let Ok(mut v) = vib.lock() {
                                 v.pulse_scaled(30, 35, global_v);
