@@ -1118,7 +1118,7 @@ fn check_stdin_keys(
     wakeup: &Arc<(Mutex<bool>, Condvar)>,
     config: &Arc<RwLock<AppConfig>>,
 ) -> StdinAction {
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 64];
     unsafe {
         let mut pollfd = libc::pollfd {
             fd: libc::STDIN_FILENO,
@@ -1128,7 +1128,27 @@ fn check_stdin_keys(
         if libc::poll(&mut pollfd, 1, 0) > 0 && (pollfd.revents & libc::POLLIN) != 0 {
             let n = io::stdin().read(&mut buf).unwrap_or(0);
             if n > 0 {
-                for &c in &buf[..n] {
+                let mut i = 0;
+                while i < n {
+                    let c = buf[i];
+                    i += 1;
+
+                    // If escape byte (27 / 0x1b), consume the full ANSI sequence so trailing
+                    // bytes (like 'B' in \x1b[B from volume down / arrows) never trigger actions or exit.
+                    if c == 27 {
+                        if i < n && (buf[i] == b'[' || buf[i] == b'O') {
+                            i += 1;
+                            while i < n {
+                                let b = buf[i];
+                                i += 1;
+                                if (b'A'..=b'Z').contains(&b) || (b'a'..=b'z').contains(&b) || b == b'~' {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     // 'q', 'Q', or Ctrl+C: exit program
                     if c == b'q' || c == b'Q' || c == 3 {
                         return StdinAction::Exit;
@@ -1141,8 +1161,8 @@ fn check_stdin_keys(
                     let global_v = if let Ok(cfg) = config.read() { cfg.vibration_strength } else { 35 };
 
                     if cur == ScreenState::Settings {
-                        // In Settings screen:
-                        if c == b'b' || c == b'B' || c == 27 || c == b'm' || c == b'M' {
+                        // In Settings screen: 'b' or 'm' / 'M' returns to Menu
+                        if c == b'b' || c == b'm' || c == b'M' {
                             if let Ok(mut s) = screen.write() {
                                 *s = ScreenState::Menu;
                             }
