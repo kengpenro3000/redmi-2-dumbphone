@@ -562,6 +562,11 @@ fn spawn_input_listener(
                                                         if let Ok(mut v) = vib.lock() {
                                                             v.pulse(12, 25);
                                                         }
+                                                    } else if cur_x <= 360 && cur_y > 480 && cur_y <= 880 {
+                                                        // Tap on "настройки" tile (icon only)
+                                                        if let Ok(mut v) = vib.lock() {
+                                                            v.pulse(12, 25);
+                                                        }
                                                     } else {
                                                         // Tap on other tiles
                                                         if let Ok(mut v) = vib.lock() {
@@ -1086,6 +1091,7 @@ fn render_screensaver(
 fn make_card_lines(
     title: &str,
     tag: &str,
+    icon: &str,
     subtitle: &str,
     status: &str,
     border_color: &str,
@@ -1143,7 +1149,7 @@ fn make_card_lines(
     };
 
     lines[2] = centered("", "");
-    lines[3] = centered("", "");
+    lines[3] = centered(icon, "\x1b[1;33m");
     lines[4] = centered(subtitle, "\x1b[1;37m");
     lines[5] = centered("", "");
     lines[6] = centered(status, "\x1b[1;32m");
@@ -1196,15 +1202,19 @@ fn render_menu(
 
     // 2. 6 Cards Grid (2 columns x 3 rows)
     let c0 = make_card_lines(
-        "заставка", "□", "ЭКРАН", "[Активно]",
+        "заставка", "□", "", "ЭКРАН", "[Активно]",
         "\x1b[1;36m", "\x1b[1;37m",
     );
     let c1 = make_card_lines(
-        "календарь", "", "СКОРО", "",
+        "календарь", "", "", "СКОРО", "",
         "\x1b[1;34m", "\x1b[1;37m",
     );
+    let c_settings = make_card_lines(
+        "настройки", "⚙", "[ ⚙ ]", "СИСТЕМА", "",
+        "\x1b[1;33m", "\x1b[1;37m",
+    );
     let c_empty = make_card_lines(
-        "пусто", "", "-", "",
+        "пусто", "", "", "-", "",
         "\x1b[2;37m", "\x1b[2;37m",
     );
 
@@ -1216,9 +1226,9 @@ fn render_menu(
     }
     let _ = writeln!(buf, "\x1b[K\r"); // Gap line 14
 
-    // Row 2 of cards (lines 15..23)
+    // Row 2 of cards (lines 15..23): Settings (left) + Empty (right)
     for i in 0..9 {
-        let _ = writeln!(buf, " {}   {}\x1b[K\r", c_empty[i], c_empty[i]);
+        let _ = writeln!(buf, " {}   {}\x1b[K\r", c_settings[i], c_empty[i]);
     }
     let _ = writeln!(buf, "\x1b[K\r"); // Gap line 24
 
