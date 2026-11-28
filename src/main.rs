@@ -3,6 +3,7 @@ use std::io::{self, stdout, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use chrono::Local;
@@ -476,12 +477,60 @@ impl BacklightManager {
         ((self.current as f32 / self.max as f32) * 100.0).round().clamp(0.0, 100.0) as u8
     }
 
+    fn set_brightness(&mut self, val: u32) {
+        let new_val = val.clamp(0, self.max);
+        self.current = new_val;
+        let _ = fs::write(self.path.join("brightness"), format!("{}\n", new_val));
+    }
+
     fn adjust(&mut self, delta: i32) {
         let step = (self.max as f32 * 0.08).round().max(1.0) as i32;
         let min_val = (self.max as f32 * 0.04).round().max(5.0) as i32;
         let new_val = (self.current as i32 + delta * step).clamp(min_val, self.max as i32) as u32;
-        self.current = new_val;
-        let _ = fs::write(self.path.join("brightness"), format!("{}\n", new_val));
+        self.set_brightness(new_val);
+    }
+}
+
+// =========================================================================
+// DISPLAY POWER & SLEEP MANAGER
+// =========================================================================
+struct DisplayPowerManager {
+    saved_brightness: u32,
+    is_sleeping: bool,
+}
+
+impl DisplayPowerManager {
+    fn new(initial_brightness: u32) -> Self {
+        Self {
+            saved_brightness: initial_brightness.max(25),
+            is_sleeping: false,
+        }
+    }
+
+    fn sleep(&mut self, bl: &mut Option<BacklightManager>) {
+        if self.is_sleeping {
+            return;
+        }
+        if let Some(ref mut b) = bl {
+            if b.current > 0 {
+                self.saved_brightness = b.current;
+            }
+            b.set_brightness(0);
+        }
+        let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
+        self.is_sleeping = true;
+    }
+
+    fn wake(&mut self, bl: &mut Option<BacklightManager>) {
+        if !self.is_sleeping {
+            return;
+        }
+        let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
+        let target = self.saved_brightness.max(25);
+        if let Some(ref mut b) = bl {
+            b.set_brightness(target);
+        }
+        self.is_sleeping = false;
     }
 }
 
@@ -494,6 +543,7 @@ fn spawn_input_listener(
     screen: Arc<RwLock<ScreenState>>,
     wakeup: Arc<(Mutex<bool>, Condvar)>,
     config: Arc<RwLock<AppConfig>>,
+    is_sleeping: Arc<AtomicBool>,
 ) -> bool {
     let mut fds = Vec::new();
     if let Ok(entries) = fs::read_dir("/dev/input") {
@@ -530,6 +580,12 @@ fn spawn_input_listener(
         let mut last_touch_time = std::time::Instant::now();
         let mut prev_screen = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
 
+        let mut display_power = DisplayPowerManager::new(
+            if let Ok(lock) = bl.lock() {
+                if let Some(ref b) = *lock { b.current } else { 30 }
+            } else { 30 }
+        );
+
         loop {
             let ret = unsafe {
                 libc::poll(
@@ -564,6 +620,43 @@ fn spawn_input_listener(
                         if bytes > 0 {
                             let count = bytes as usize / std::mem::size_of::<libc::input_event>();
                             for ev in &ev_buf[..count] {
+                                // 0. Check for Power key (KEY_POWER = 116)
+                                if ev.type_ == 1 && ev.code == 116 && ev.value == 1 {
+                                    let now_sleeping = !is_sleeping.load(Ordering::SeqCst);
+                                    let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+
+                                    if now_sleeping {
+                                        // Enter sleep
+                                        if let Ok(mut lock) = bl.lock() {
+                                            display_power.sleep(&mut *lock);
+                                        }
+                                        is_sleeping.store(true, Ordering::SeqCst);
+                                        if let Ok(mut v) = vib.lock() {
+                                            v.pulse_scaled(26, 30, global_v);
+                                        }
+                                    } else {
+                                        // Wake up
+                                        if let Ok(mut lock) = bl.lock() {
+                                            display_power.wake(&mut *lock);
+                                        }
+                                        is_sleeping.store(false, Ordering::SeqCst);
+                                        if let Ok(mut v) = vib.lock() {
+                                            v.pulse_scaled(30, 35, global_v);
+                                        }
+                                        let (lock, cvar) = &*wakeup;
+                                        if let Ok(mut flag) = lock.lock() {
+                                            *flag = true;
+                                            cvar.notify_all();
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                // If sleeping: ignore all other touch and button inputs!
+                                if is_sleeping.load(Ordering::SeqCst) {
+                                    continue;
+                                }
+
                                 // 1. Absolute touch coordinates tracking
                                 if ev.type_ == 3 {
                                     // EV_ABS
@@ -1184,6 +1277,8 @@ fn check_stdin_keys(
     vib: &Arc<Mutex<Vibrator>>,
     wakeup: &Arc<(Mutex<bool>, Condvar)>,
     config: &Arc<RwLock<AppConfig>>,
+    bl: &Arc<Mutex<Option<BacklightManager>>>,
+    is_sleeping: &Arc<AtomicBool>,
 ) -> StdinAction {
     let mut buf = [0u8; 64];
     unsafe {
@@ -1199,6 +1294,23 @@ fn check_stdin_keys(
                 while i < n {
                     let c = buf[i];
                     i += 1;
+
+                    // If sleeping: any key in stdin wakes up!
+                    if is_sleeping.load(Ordering::SeqCst) {
+                        let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
+                        if let Ok(mut lock) = bl.lock() {
+                            if let Some(ref mut b) = *lock {
+                                b.set_brightness(b.current.max(25));
+                            }
+                        }
+                        is_sleeping.store(false, Ordering::SeqCst);
+                        let (lock, cvar) = &**wakeup;
+                        if let Ok(mut flag) = lock.lock() {
+                            *flag = true;
+                            cvar.notify_all();
+                        }
+                        return StdinAction::Redraw;
+                    }
 
                     // If escape byte (27 / 0x1b), consume the full ANSI sequence so trailing
                     // bytes (like 'B' in \x1b[B from volume down / arrows) never trigger actions or exit.
@@ -1219,6 +1331,23 @@ fn check_stdin_keys(
                     // 'q', 'Q', or Ctrl+C: exit program
                     if c == b'q' || c == b'Q' || c == 3 {
                         return StdinAction::Exit;
+                    }
+
+                    // 'p' or 'P': toggle sleep mode
+                    if c == b'p' || c == b'P' {
+                        let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
+                        if let Ok(mut lock) = bl.lock() {
+                            if let Some(ref mut b) = *lock {
+                                b.set_brightness(0);
+                            }
+                        }
+                        is_sleeping.store(true, Ordering::SeqCst);
+                        let (lock, cvar) = &**wakeup;
+                        if let Ok(mut flag) = lock.lock() {
+                            *flag = true;
+                            cvar.notify_all();
+                        }
+                        return StdinAction::Redraw;
                     }
                     let cur = if let Ok(s) = screen.read() {
                         *s
@@ -1923,6 +2052,7 @@ fn main() {
     let vibrator = Arc::new(Mutex::new(Vibrator::new()));
     let backlight = Arc::new(Mutex::new(BacklightManager::new()));
     let screen_state = Arc::new(RwLock::new(initial_screen));
+    let is_sleeping = Arc::new(AtomicBool::new(false));
 
     let has_input_permission = spawn_input_listener(
         Arc::clone(&backlight),
@@ -1930,6 +2060,7 @@ fn main() {
         Arc::clone(&screen_state),
         Arc::clone(&wakeup),
         Arc::clone(&config),
+        Arc::clone(&is_sleeping),
     );
 
     let bat_path = resolve_battery_path();
@@ -1940,6 +2071,7 @@ fn main() {
     let wakeup_clone = Arc::clone(&wakeup);
     let vibrator_clone = Arc::clone(&vibrator);
     let config_clone = Arc::clone(&config);
+    let is_sleeping_charger = Arc::clone(&is_sleeping);
 
     // Fast charger connection monitoring loop:
     thread::spawn(move || {
@@ -1954,7 +2086,8 @@ fn main() {
         let mut counter = 0u32;
 
         loop {
-            thread::sleep(Duration::from_millis(150));
+            let sleep_dur = if is_sleeping_charger.load(Ordering::SeqCst) { 1000 } else { 150 };
+            thread::sleep(Duration::from_millis(sleep_dur));
             counter += 1;
 
             let is_charging = check_is_charging(&bat_path);
@@ -1998,7 +2131,28 @@ fn main() {
     let mut prev_scr = initial_screen;
 
     loop {
-        match check_stdin_keys(&screen_state, &vibrator, &wakeup, &config) {
+        // Sleep state handling: wait on condvar indefinitely with zero CPU usage
+        if is_sleeping.load(Ordering::SeqCst) {
+            let (lock, cvar) = &*wakeup;
+            if let Ok(mut flag) = lock.lock() {
+                while is_sleeping.load(Ordering::SeqCst) && !*flag {
+                    match cvar.wait(flag) {
+                        Ok(f) => flag = f,
+                        Err(e) => {
+                            flag = e.into_inner();
+                            break;
+                        }
+                    }
+                }
+                *flag = false;
+            }
+            // Waking up: clean terminal wipe before rendering
+            print!("\x1b[2J\x1b[H");
+            stdout().flush().ok();
+            continue;
+        }
+
+        match check_stdin_keys(&screen_state, &vibrator, &wakeup, &config, &backlight, &is_sleeping) {
             StdinAction::Exit => break,
             StdinAction::Redraw => {}
             StdinAction::Continue => {}
