@@ -1,0 +1,1405 @@
+use std::fs;
+use std::io::{self, stdout, Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::Duration;
+use chrono::Local;
+use std::fmt::Write as FmtWrite;
+
+// =========================================================================
+// SCREEN STATE MANAGEMENT
+// =========================================================================
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ScreenState {
+    Screensaver,
+    Menu,
+}
+
+// =========================================================================
+// 5-LINE BOLD BLOCK ASCII DIGITS FOR SCREENSAVER (Height: 5, Width: 4)
+// =========================================================================
+const DIGITS: [[&str; 5]; 10] = [
+    ["████", "█  █", "█  █", "█  █", "████"], // 0
+    ["  ██", "  ██", "  ██", "  ██", "  ██"], // 1
+    ["████", "   █", "████", "█   ", "████"], // 2
+    ["████", "   █", "████", "   █", "████"], // 3
+    ["█  █", "█  █", "████", "   █", "   █"], // 4
+    ["████", "█   ", "████", "   █", "████"], // 5
+    ["████", "█   ", "████", "█  █", "████"], // 6
+    ["████", "   █", "   █", "   █", "   █"], // 7
+    ["████", "█  █", "████", "█  █", "████"], // 8
+    ["████", "█  █", "████", "   █", "████"], // 9
+];
+
+const COLON: [&str; 5] = [
+    "  ",
+    "██",
+    "  ",
+    "██",
+    "  ",
+];
+
+const SPACE: [&str; 5] = [
+    "  ",
+    "  ",
+    "  ",
+    "  ",
+    "  ",
+];
+
+fn render_big_time(time_str: &str) -> (Vec<String>, usize) {
+    let mut lines = vec![String::new(), String::new(), String::new(), String::new(), String::new()];
+    let mut width = 0;
+
+    for (i, ch) in time_str.chars().enumerate() {
+        if i > 0 {
+            for row in 0..5 {
+                lines[row].push(' ');
+            }
+            width += 1;
+        }
+        match ch {
+            '0'..='9' => {
+                let idx = ch.to_digit(10).unwrap() as usize;
+                for row in 0..5 {
+                    lines[row].push_str(DIGITS[idx][row]);
+                }
+                width += 4;
+            }
+            ':' => {
+                for row in 0..5 {
+                    lines[row].push_str(COLON[row]);
+                }
+                width += 2;
+            }
+            _ => {
+                for row in 0..5 {
+                    lines[row].push_str(SPACE[row]);
+                }
+                width += 2;
+            }
+        }
+    }
+    (lines, width)
+}
+
+// =========================================================================
+// HAPTICS & VIBRATOR (Qualcomm PMIC Force Feedback)
+// =========================================================================
+const EVIOCSFF: libc::c_int = 0x40304580u32 as i32;
+
+#[repr(C)]
+#[derive(Default)]
+struct ff_replay {
+    length: u16,
+    delay: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ff_rumble_effect {
+    strong_magnitude: u16,
+    weak_magnitude: u16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ff_trigger {
+    button: u16,
+    interval: u16,
+}
+
+#[repr(C)]
+struct ff_effect {
+    type_: u16,
+    id: i16,
+    direction: u16,
+    trigger: ff_trigger,
+    replay: ff_replay,
+    u: [u64; 4],
+}
+
+struct Vibrator {
+    fd: Option<libc::c_int>,
+    effect_id: i16,
+}
+
+impl Vibrator {
+    fn new() -> Self {
+        let mut chosen = None;
+        if let Ok(entries) = fs::read_dir("/dev/input") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if name.starts_with("event") {
+                    let sysfs_name = PathBuf::from("/sys/class/input")
+                        .join(&*name)
+                        .join("device/name");
+                    if let Ok(content) = fs::read_to_string(sysfs_name) {
+                        if content.to_lowercase().contains("vib") {
+                            chosen = Some(path);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let path = chosen.unwrap_or_else(|| PathBuf::from("/dev/input/event4"));
+        let file = fs::OpenOptions::new().read(true).write(true).open(&path).ok();
+
+        let mut vib = Self {
+            fd: file.map(|f| {
+                let raw = f.as_raw_fd();
+                std::mem::forget(f);
+                raw
+            }),
+            effect_id: -1,
+        };
+
+        if let Some(fd) = vib.fd {
+            let mut effect = ff_effect {
+                type_: 0x50, // FF_RUMBLE
+                id: -1,
+                direction: 0,
+                trigger: ff_trigger::default(),
+                replay: ff_replay {
+                    length: 100,
+                    delay: 0,
+                },
+                u: [0; 4],
+            };
+            let rumble = ff_rumble_effect {
+                strong_magnitude: 0xFFFF,
+                weak_magnitude: 0xFFFF,
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &rumble as *const _ as *const u8,
+                    effect.u.as_mut_ptr() as *mut u8,
+                    std::mem::size_of::<ff_rumble_effect>(),
+                );
+                if libc::ioctl(fd, EVIOCSFF, &mut effect) == 0 {
+                    vib.effect_id = effect.id;
+                }
+            }
+        }
+
+        vib
+    }
+
+    fn pulse(&mut self, duration_ms: u16, strength_pct: u8) {
+        let fd = match self.fd {
+            Some(fd) if self.effect_id >= 0 => fd,
+            _ => return,
+        };
+
+        let mag = ((strength_pct.clamp(1, 100) as u32 * 0xFFFF) / 100) as u16;
+
+        let mut effect = ff_effect {
+            type_: 0x50,
+            id: self.effect_id,
+            direction: 0,
+            trigger: ff_trigger::default(),
+            replay: ff_replay {
+                length: duration_ms,
+                delay: 0,
+            },
+            u: [0; 4],
+        };
+        let rumble = ff_rumble_effect {
+            strong_magnitude: mag,
+            weak_magnitude: mag,
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &rumble as *const _ as *const u8,
+                effect.u.as_mut_ptr() as *mut u8,
+                std::mem::size_of::<ff_rumble_effect>(),
+            );
+            libc::ioctl(fd, EVIOCSFF, &mut effect);
+
+            let play = libc::input_event {
+                time: libc::timeval { tv_sec: 0, tv_usec: 0 },
+                type_: 0x15, // EV_FF
+                code: self.effect_id as u16,
+                value: 1,
+            };
+            libc::write(
+                fd,
+                &play as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::input_event>(),
+            );
+        }
+    }
+}
+
+// =========================================================================
+// BACKLIGHT MANAGER
+// =========================================================================
+struct BacklightManager {
+    current: u32,
+    max: u32,
+    path: PathBuf,
+    has_write_permission: bool,
+}
+
+impl BacklightManager {
+    fn new() -> Option<Self> {
+        let base = Path::new("/sys/class/backlight");
+        let mut chosen = None;
+        if let Ok(entries) = fs::read_dir(base) {
+            for entry in entries.flatten() {
+                chosen = Some(entry.path());
+                break;
+            }
+        }
+        let dir = chosen.unwrap_or_else(|| base.join("backlight"));
+        let max = fs::read_to_string(dir.join("max_brightness"))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        let current = fs::read_to_string(dir.join("brightness"))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+
+        let has_write_permission = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("brightness"))
+            .is_ok();
+
+        Some(Self {
+            current,
+            max,
+            path: dir,
+            has_write_permission,
+        })
+    }
+
+    fn percent(&self) -> u8 {
+        if self.max == 0 {
+            return 100;
+        }
+        ((self.current as f32 / self.max as f32) * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+
+    fn adjust(&mut self, delta: i32) {
+        let step = (self.max as f32 * 0.08).round().max(1.0) as i32;
+        let min_val = (self.max as f32 * 0.04).round().max(5.0) as i32;
+        let new_val = (self.current as i32 + delta * step).clamp(min_val, self.max as i32) as u32;
+        self.current = new_val;
+        let _ = fs::write(self.path.join("brightness"), format!("{}\n", new_val));
+    }
+}
+
+// =========================================================================
+// HARDWARE INPUT LISTENER (Volume keys + Touchscreen + Capacitive buttons)
+// =========================================================================
+fn spawn_input_listener(
+    bl: Arc<Mutex<Option<BacklightManager>>>,
+    vib: Arc<Mutex<Vibrator>>,
+    screen: Arc<RwLock<ScreenState>>,
+    wakeup: Arc<(Mutex<bool>, Condvar)>,
+) -> bool {
+    let mut fds = Vec::new();
+    if let Ok(entries) = fs::read_dir("/dev/input") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("event") {
+                if let Ok(file) = fs::OpenOptions::new().read(true).open(entry.path()) {
+                    fds.push(file);
+                }
+            }
+        }
+    }
+
+    if fds.is_empty() {
+        return false;
+    }
+
+    thread::spawn(move || {
+        let poll_fds: Vec<libc::pollfd> = fds
+            .iter()
+            .map(|f| libc::pollfd {
+                fd: f.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+
+        let mut poll_fds_copy = poll_fds;
+        let mut cur_x: i32 = -1;
+        let mut cur_y: i32 = -1;
+        let mut tracking_active = false;
+        let mut new_touch_started = false;
+        let mut last_touch_action = std::time::Instant::now();
+        let mut last_touch_time = std::time::Instant::now();
+
+        loop {
+            let ret = unsafe {
+                libc::poll(
+                    poll_fds_copy.as_mut_ptr(),
+                    poll_fds_copy.len() as libc::nfds_t,
+                    50,
+                )
+            };
+
+            let now = std::time::Instant::now();
+
+            if ret == 0 {
+                // Safety watchdog: reset touch tracking state if no events for 200ms
+                if tracking_active && now.duration_since(last_touch_time).as_millis() >= 200 {
+                    tracking_active = false;
+                    new_touch_started = false;
+                    cur_x = -1;
+                    cur_y = -1;
+                }
+            } else if ret > 0 {
+                let mut changed = false;
+                for pfd in &poll_fds_copy {
+                    if (pfd.revents & libc::POLLIN) != 0 {
+                        let mut ev_buf: [libc::input_event; 32] = unsafe { std::mem::zeroed() };
+                        let bytes = unsafe {
+                            libc::read(
+                                pfd.fd,
+                                ev_buf.as_mut_ptr() as *mut libc::c_void,
+                                std::mem::size_of_val(&ev_buf),
+                            )
+                        };
+                        if bytes > 0 {
+                            let count = bytes as usize / std::mem::size_of::<libc::input_event>();
+                            for ev in &ev_buf[..count] {
+                                // 1. Absolute touch coordinates tracking
+                                if ev.type_ == 3 {
+                                    // EV_ABS
+                                    last_touch_time = now;
+                                    if ev.code == 0x35 {
+                                        // ABS_MT_POSITION_X: only update on positive coordinate
+                                        // (ft5x06 sends val=0 for inactive slot 1, which must be ignored!)
+                                        if ev.value > 0 {
+                                            cur_x = ev.value;
+                                            if !tracking_active {
+                                                tracking_active = true;
+                                                new_touch_started = true;
+                                            }
+                                        }
+                                    } else if ev.code == 0x36 {
+                                        // ABS_MT_POSITION_Y: only update on positive coordinate
+                                        if ev.value > 0 {
+                                            cur_y = ev.value;
+                                            if !tracking_active {
+                                                tracking_active = true;
+                                                new_touch_started = true;
+                                            }
+                                        }
+                                    } else if ev.code == 0x39 {
+                                        // ABS_MT_TRACKING_ID
+                                        if ev.value >= 0 {
+                                            tracking_active = true;
+                                            new_touch_started = true;
+                                        } else {
+                                            // ev.value == -1: finger released
+                                            tracking_active = false;
+                                            new_touch_started = false;
+                                            cur_x = -1;
+                                            cur_y = -1;
+                                        }
+                                    }
+                                }
+                                // 2. Hardware keys and touch events
+                                else if ev.type_ == 1 {
+                                    // Volume buttons
+                                    if ev.value == 1 || ev.value == 2 {
+                                        if ev.code == 115 {
+                                            // KEY_VOLUMEUP
+                                            if let Ok(mut lock) = bl.lock() {
+                                                if let Some(ref mut b) = *lock {
+                                                    b.adjust(1);
+                                                    changed = true;
+                                                }
+                                            }
+                                            if let Ok(mut v) = vib.lock() {
+                                                v.pulse(14, 30);
+                                            }
+                                        } else if ev.code == 114 {
+                                            // KEY_VOLUMEDOWN
+                                            if let Ok(mut lock) = bl.lock() {
+                                                if let Some(ref mut b) = *lock {
+                                                    b.adjust(-1);
+                                                    changed = true;
+                                                }
+                                            }
+                                            if let Ok(mut v) = vib.lock() {
+                                                v.pulse(14, 30);
+                                            }
+                                        }
+                                        // Discrete KEY_MENU (code 139) or KEY_APPSELECT (code 580)
+                                        else if ev.code == 139 || ev.code == 580 || ev.code == 217 {
+                                            let cur_scr = if let Ok(s) = screen.read() {
+                                                *s
+                                            } else {
+                                                ScreenState::Screensaver
+                                            };
+                                            let next_scr = match cur_scr {
+                                                ScreenState::Screensaver => ScreenState::Menu,
+                                                ScreenState::Menu => ScreenState::Screensaver,
+                                            };
+                                            if let Ok(mut s) = screen.write() {
+                                                *s = next_scr;
+                                            }
+                                            if let Ok(mut v) = vib.lock() {
+                                                v.pulse(18, 35);
+                                            }
+                                            changed = true;
+                                        }
+                                        // Discrete KEY_BACK (158) or KEY_HOMEPAGE (172)
+                                        else if ev.code == 158 || ev.code == 172 {
+                                            let cur_scr = if let Ok(s) = screen.read() {
+                                                *s
+                                            } else {
+                                                ScreenState::Screensaver
+                                            };
+                                            if cur_scr == ScreenState::Menu {
+                                                if let Ok(mut s) = screen.write() {
+                                                    *s = ScreenState::Screensaver;
+                                                }
+                                                changed = true;
+                                            }
+                                            if let Ok(mut v) = vib.lock() {
+                                                v.pulse(18, 35);
+                                            }
+                                        }
+                                    }
+
+                                    // BTN_TOUCH: 1 = touch down, 0 = touch up
+                                    if ev.code == 330 {
+                                        if ev.value == 1 {
+                                            if !tracking_active {
+                                                tracking_active = true;
+                                                new_touch_started = true;
+                                            }
+                                        } else if ev.value == 0 {
+                                            tracking_active = false;
+                                            new_touch_started = false;
+                                            cur_x = -1;
+                                            cur_y = -1;
+                                        }
+                                    }
+                                }
+                                // 3. SYN_REPORT: Entire touch frame packet is ready
+                                else if ev.type_ == 0 && ev.code == 0 {
+                                    if new_touch_started && cur_x > 0 && cur_y > 0 {
+                                        new_touch_started = false;
+
+                                        if now.duration_since(last_touch_action).as_millis() >= 80 {
+                                            last_touch_action = now;
+
+                                            let cur_scr = if let Ok(s) = screen.read() {
+                                                *s
+                                            } else {
+                                                ScreenState::Screensaver
+                                            };
+
+                                            // Redmi 2 Bottom Capacitive Buttons area: strictly below LCD (Y >= 1300, hardware sends Y = 1344)
+                                            // Does NOT overlap with the active screen (0..1280)
+                                            if cur_y >= 1300 {
+                                                if cur_x < 260 {
+                                                    // Capacitive [MENU] button (Left, center X = 160)
+                                                    let next_scr = match cur_scr {
+                                                        ScreenState::Screensaver => ScreenState::Menu,
+                                                        ScreenState::Menu => ScreenState::Screensaver,
+                                                    };
+                                                    if let Ok(mut s) = screen.write() {
+                                                        *s = next_scr;
+                                                    }
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.pulse(18, 35); // Crisp, subtle 18ms click at 35% force
+                                                    }
+                                                    changed = true;
+                                                } else if cur_x <= 460 {
+                                                    // Capacitive [HOME] button (Center, center X = 360)
+                                                    if cur_scr == ScreenState::Menu {
+                                                        if let Ok(mut s) = screen.write() {
+                                                            *s = ScreenState::Screensaver;
+                                                        }
+                                                        changed = true;
+                                                    }
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.pulse(18, 35);
+                                                    }
+                                                } else {
+                                                    // Capacitive [BACK] button (Right, center X = 560)
+                                                    if cur_scr == ScreenState::Menu {
+                                                        if let Ok(mut s) = screen.write() {
+                                                            *s = ScreenState::Screensaver;
+                                                        }
+                                                        changed = true;
+                                                    }
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.pulse(18, 35);
+                                                    }
+                                                }
+                                            }
+                                            // Active Screen area (0 <= Y <= 1280)
+                                            else if cur_y <= 1280 {
+                                                if cur_scr == ScreenState::Menu {
+                                                    if cur_x <= 360 && cur_y <= 480 {
+                                                        // Tap on top-left tile: "заставка"
+                                                        if let Ok(mut s) = screen.write() {
+                                                            *s = ScreenState::Screensaver;
+                                                        }
+                                                        if let Ok(mut v) = vib.lock() {
+                                                            v.pulse(12, 25); // Instantaneous, light 12ms tap at 25%
+                                                        }
+                                                        changed = true;
+                                                    } else if cur_x > 360 && cur_y <= 480 {
+                                                        // Tap on "календарь" tile
+                                                        if let Ok(mut v) = vib.lock() {
+                                                            v.pulse(12, 25);
+                                                        }
+                                                    } else {
+                                                        // Tap on other tiles
+                                                        if let Ok(mut v) = vib.lock() {
+                                                            v.pulse(10, 20);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let (lock, cvar) = &*wakeup;
+                    if let Ok(mut flag) = lock.lock() {
+                        *flag = true;
+                        cvar.notify_one();
+                    }
+                }
+            }
+        }
+    });
+
+    true
+}
+
+// =========================================================================
+// BATTERY TELEMETRY & SMOOTHING
+// =========================================================================
+#[derive(Clone)]
+struct BatteryInfo {
+    capacity: u8,
+    status: String,
+    temp_c: Option<f32>,
+    voltage_v: Option<f32>,
+    current_now_ua: Option<f32>,
+    charge_full_design_uah: f32,
+    is_charging: bool,
+}
+
+fn resolve_battery_path() -> PathBuf {
+    let base_path = Path::new("/sys/class/power_supply");
+    if let Ok(entries) = fs::read_dir(base_path) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.contains("battery") || name.starts_with("BAT") {
+                return path;
+            }
+        }
+    }
+    base_path.join("smb1360-battery")
+}
+
+fn check_is_charging(bat_dir: &Path) -> bool {
+    if let Ok(status) = fs::read_to_string(bat_dir.join("status")) {
+        let s = status.trim().to_lowercase();
+        if s == "charging" {
+            return true;
+        }
+        if s == "discharging" || s == "not charging" {
+            return false;
+        }
+    }
+
+    if let Ok(cable_state) = fs::read_to_string("/sys/class/extcon/extcon0/cable.0/state") {
+        if cable_state.trim() == "1" {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn read_battery_info(dir: &Path) -> BatteryInfo {
+    let capacity = fs::read_to_string(dir.join("capacity"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+
+    let status = fs::read_to_string(dir.join("status"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "Unknown".to_string());
+
+    let temp_c = fs::read_to_string(dir.join("temp"))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|t| t / 10.0);
+
+    let voltage_v = fs::read_to_string(dir.join("voltage_now"))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|v| v / 1_000_000.0);
+
+    let current_now_ua = fs::read_to_string(dir.join("current_now"))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok());
+
+    let charge_full_design_uah = fs::read_to_string(dir.join("charge_full_design"))
+        .or_else(|_| fs::read_to_string(dir.join("charge_full")))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(2_200_000.0);
+
+    let is_charging = check_is_charging(dir);
+
+    BatteryInfo {
+        capacity,
+        status,
+        temp_c,
+        voltage_v,
+        current_now_ua,
+        charge_full_design_uah,
+        is_charging,
+    }
+}
+
+struct CurrentSmoother {
+    smoothed: f32,
+    initialized: bool,
+}
+
+impl CurrentSmoother {
+    fn new() -> Self {
+        Self {
+            smoothed: 0.0,
+            initialized: false,
+        }
+    }
+
+    fn update(&mut self, raw_current_ua: f32) -> f32 {
+        let abs_current = raw_current_ua.abs();
+        if !self.initialized {
+            if abs_current > 1000.0 {
+                self.smoothed = abs_current;
+                self.initialized = true;
+            }
+        } else if abs_current > 1000.0 {
+            self.smoothed = 0.1 * abs_current + 0.9 * self.smoothed;
+        }
+        self.smoothed
+    }
+}
+
+fn estimate_time_string(bat: &BatteryInfo, smoothed_current_ua: f32) -> String {
+    let s = bat.status.trim().to_lowercase();
+
+    if !bat.is_charging {
+        let current_ua = if smoothed_current_ua > 10_000.0 {
+            smoothed_current_ua
+        } else {
+            180_000.0
+        };
+        let left_uah = (bat.capacity as f32) * (bat.charge_full_design_uah / 100.0);
+        let hours = left_uah / current_ua;
+        format!("\x1b[1;33m⏱ До разрядки: {}\x1b[0m", format_hours(hours))
+    } else {
+        if s == "full" || bat.capacity >= 100 {
+            "\x1b[1;32m✓ Заряжен (работает от сети)\x1b[0m".to_string()
+        } else {
+            let current_ua = if smoothed_current_ua > 10_000.0 {
+                smoothed_current_ua
+            } else {
+                300_000.0
+            };
+            let remaining_uah = (100.0 - bat.capacity as f32).max(0.0) * (bat.charge_full_design_uah / 100.0);
+            let hours = remaining_uah / current_ua;
+            format!("\x1b[1;32m⚡ До полной зарядки: {}\x1b[0m", format_hours(hours))
+        }
+    }
+}
+
+fn estimate_compact_time_string(bat: &BatteryInfo, smoothed_current_ua: f32) -> String {
+    let s = bat.status.trim().to_lowercase();
+    if !bat.is_charging {
+        let current_ua = if smoothed_current_ua > 10_000.0 {
+            smoothed_current_ua
+        } else {
+            180_000.0
+        };
+        let left_uah = (bat.capacity as f32) * (bat.charge_full_design_uah / 100.0);
+        let hours = left_uah / current_ua;
+        format!("⏱ {}", format_hours(hours))
+    } else {
+        if s == "full" || bat.capacity >= 100 {
+            "✓ Полный".to_string()
+        } else {
+            let current_ua = if smoothed_current_ua > 10_000.0 {
+                smoothed_current_ua
+            } else {
+                300_000.0
+            };
+            let remaining_uah = (100.0 - bat.capacity as f32).max(0.0) * (bat.charge_full_design_uah / 100.0);
+            let hours = remaining_uah / current_ua;
+            format!("⚡ {}", format_hours(hours))
+        }
+    }
+}
+
+fn format_hours(hours: f32) -> String {
+    if hours.is_nan() || hours.is_infinite() || hours <= 0.0 {
+        return "расчет...".to_string();
+    }
+    let total_mins = (hours * 60.0).round() as u32;
+    if total_mins > 60 * 99 {
+        return "> 99 ч".to_string();
+    }
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h > 0 {
+        format!("~{}ч {:02}м", h, m)
+    } else {
+        format!("~{}м", m)
+    }
+}
+
+fn render_progress_bar(pct: u8, width: usize) -> String {
+    let filled = ((pct as usize * width) + 50) / 100;
+    let mut bar = String::with_capacity(width * 4);
+    for i in 0..width {
+        if i < filled {
+            bar.push('█');
+        } else {
+            bar.push('░');
+        }
+    }
+    bar
+}
+
+// =========================================================================
+// RAW TERMINAL SETUP
+// =========================================================================
+struct RawTerminal;
+
+impl RawTerminal {
+    fn enter() -> Self {
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) == 0 {
+                let mut raw = termios;
+                libc::cfmakeraw(&mut raw);
+                raw.c_oflag |= libc::OPOST;
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
+            }
+        }
+        print!("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        stdout().flush().ok();
+        RawTerminal
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        print!("\x1b[?25h\x1b[?1049l\x1b[0m\r\n");
+        stdout().flush().ok();
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) == 0 {
+                termios.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG;
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &termios);
+            }
+        }
+    }
+}
+
+enum StdinAction {
+    Continue,
+    Redraw,
+    Exit,
+}
+
+fn check_stdin_keys(
+    screen: &Arc<RwLock<ScreenState>>,
+    vib: &Arc<Mutex<Vibrator>>,
+    wakeup: &Arc<(Mutex<bool>, Condvar)>,
+) -> StdinAction {
+    let mut buf = [0u8; 32];
+    unsafe {
+        let mut pollfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if libc::poll(&mut pollfd, 1, 0) > 0 && (pollfd.revents & libc::POLLIN) != 0 {
+            let n = io::stdin().read(&mut buf).unwrap_or(0);
+            if n > 0 {
+                for &c in &buf[..n] {
+                    // 'q', 'Q', or Ctrl+C: exit program
+                    if c == b'q' || c == b'Q' || c == 3 {
+                        return StdinAction::Exit;
+                    }
+                    // 'm' or 'M': toggle Menu / Screensaver (useful for remote testing)
+                    if c == b'm' || c == b'M' {
+                        let cur = if let Ok(s) = screen.read() {
+                            *s
+                        } else {
+                            ScreenState::Screensaver
+                        };
+                        let next = match cur {
+                            ScreenState::Screensaver => ScreenState::Menu,
+                            ScreenState::Menu => ScreenState::Screensaver,
+                        };
+                        if let Ok(mut s) = screen.write() {
+                            *s = next;
+                        }
+                        if let Ok(mut v) = vib.lock() {
+                            v.pulse(18, 35);
+                        }
+                        let (lock, cvar) = &**wakeup;
+                        if let Ok(mut flag) = lock.lock() {
+                            *flag = true;
+                            cvar.notify_one();
+                        }
+                        return StdinAction::Redraw;
+                    }
+                }
+            }
+        }
+    }
+    StdinAction::Continue
+}
+
+fn get_term_size() -> (usize, usize) {
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            (ws.ws_col as usize, ws.ws_row as usize)
+        } else {
+            (45, 40)
+        }
+    }
+}
+
+fn center_text(text: &str, visual_len: usize, width: usize) -> String {
+    let pad = width.saturating_sub(visual_len) / 2;
+    format!("{}{}", " ".repeat(pad), text)
+}
+
+fn strip_ansi_len(s: &str) -> usize {
+    let mut len = 0;
+    let mut in_escape = false;
+    for ch in s.chars() {
+        if ch == '\x1b' {
+            in_escape = true;
+        } else if in_escape {
+            if ch == 'm' {
+                in_escape = false;
+            }
+        } else {
+            len += 1;
+        }
+    }
+    len
+}
+
+// =========================================================================
+// SCREENSAVER VIEW (Unchanged, 100% preserves original interface)
+// =========================================================================
+fn render_screensaver(
+    cols: usize,
+    rows: usize,
+    bat: &BatteryInfo,
+    smoothed_current: f32,
+    brightness_pct: u8,
+    has_input_permission: bool,
+    can_write_bl: bool,
+) -> String {
+    let now = Local::now();
+    let time_str = now.format("%H:%M:%S").to_string();
+    let date_str = now.format("%A, %d %B %Y").to_string();
+
+    let is_charging = bat.is_charging;
+    let time_estimate_str = estimate_time_string(bat, smoothed_current);
+
+    let (bat_color, icon) = if is_charging {
+        ("\x1b[1;32m", "⚡") // Green charging
+    } else if bat.capacity <= 15 {
+        ("\x1b[1;31m", "🪫") // Red critical
+    } else if bat.capacity <= 30 {
+        ("\x1b[1;33m", "🔋") // Yellow low
+    } else {
+        ("\x1b[1;32m", "🔋") // Green normal
+    };
+
+    let bar_width = cols.saturating_sub(10).clamp(16, 34);
+    let bar = render_progress_bar(bat.capacity, bar_width);
+    let bright_bar = render_progress_bar(brightness_pct, bar_width);
+    let (big_digits, clock_width) = render_big_time(&time_str);
+
+    let mut buf = String::with_capacity(4096);
+    buf.push_str("\x1b[H"); // Cursor home
+
+    let fixed_lines = 19;
+    let extra_lines = rows.saturating_sub(fixed_lines);
+
+    let pad_top = (extra_lines * 3) / 10;
+    let pad_mid = (extra_lines * 3) / 10;
+    let pad_bot = extra_lines.saturating_sub(pad_top + pad_mid);
+
+    let border_h = "═".repeat(cols);
+    let border_thin = "─".repeat(cols);
+
+    // Header
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h);
+    let date_vis_len = date_str.chars().count();
+    let centered_date = center_text(&date_str, date_vis_len, cols);
+    let _ = writeln!(buf, "\x1b[1;37m{}\x1b[0m\x1b[K\r", centered_date);
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h);
+
+    // Pad above clock
+    for _ in 0..pad_top {
+        let _ = writeln!(buf, "\x1b[K\r");
+    }
+
+    // Clock
+    for line in big_digits {
+        let centered = center_text(&line, clock_width, cols);
+        let _ = writeln!(buf, "\x1b[1;37m{}\x1b[0m\x1b[K\r", centered);
+    }
+
+    // Pad below clock
+    for _ in 0..pad_mid {
+        let _ = writeln!(buf, "\x1b[K\r");
+    }
+
+    // Battery Section
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
+
+    let status_text = if is_charging {
+        let s = bat.status.trim().to_lowercase();
+        if s == "full" || bat.capacity >= 100 {
+            "Заряжен"
+        } else {
+            "Зарядка"
+        }
+    } else {
+        "Разрядка"
+    };
+
+    let bat_text = format!("{} Батарея: {}% [{}]", icon, bat.capacity, status_text);
+    let bat_vis_len = bat_text.chars().count();
+    let centered_bat = center_text(
+        &format!("{} Батарея: {}{}% \x1b[1;37m[{}]\x1b[0m", icon, bat_color, bat.capacity, status_text),
+        bat_vis_len,
+        cols,
+    );
+    let _ = writeln!(buf, "{}\x1b[K\r", centered_bat);
+
+    let bar_display = format!("[{}]", bar);
+    let centered_bar = center_text(&format!("{}[{}]\x1b[0m", bat_color, bar), bar_display.chars().count(), cols);
+    let _ = writeln!(buf, "{}\x1b[K\r", centered_bar);
+
+    // Estimated remaining time / charge time
+    let time_vis_len = strip_ansi_len(&time_estimate_str);
+    let centered_time_est = center_text(&time_estimate_str, time_vis_len, cols);
+    let _ = writeln!(buf, "{}\x1b[K\r", centered_time_est);
+
+    if let (Some(v), Some(t)) = (bat.voltage_v, bat.temp_c) {
+        let current_ma = smoothed_current / 1000.0;
+        let vt_str = if is_charging {
+            format!("Ток зарядки: +{:.0}мА  •  {:.2}V  •  {:.1}°C", current_ma, v, t)
+        } else {
+            format!("Расход тока: {:.0}мА  •  {:.2}V  •  {:.1}°C", current_ma, v, t)
+        };
+        let centered_vt = center_text(&vt_str, vt_str.chars().count(), cols);
+        let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_vt);
+    } else {
+        let _ = writeln!(buf, "\x1b[K\r");
+    }
+
+    // Brightness Section
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
+
+    let perm_hint = if !has_input_permission || !can_write_bl {
+        " (Vol [+][-])"
+    } else {
+        " [Громкость +/-]"
+    };
+
+    let bright_text = format!("☀️ Яркость: {}%{}", brightness_pct, perm_hint);
+    let bright_vis_len = bright_text.chars().count();
+    let centered_bright = center_text(
+        &format!("☀️ Яркость: \x1b[1;33m{}%\x1b[0m\x1b[2;37m{}\x1b[0m", brightness_pct, perm_hint),
+        bright_vis_len,
+        cols,
+    );
+    let _ = writeln!(buf, "{}\x1b[K\r", centered_bright);
+
+    let bright_bar_display = format!("[{}]", bright_bar);
+    let centered_bright_bar = center_text(
+        &format!("\x1b[1;33m[{}]\x1b[0m", bright_bar),
+        bright_bar_display.chars().count(),
+        cols,
+    );
+    let _ = writeln!(buf, "{}\x1b[K\r", centered_bright_bar);
+
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
+
+    // Pad above footer
+    for _ in 0..pad_bot {
+        let _ = writeln!(buf, "\x1b[K\r");
+    }
+
+    // Footer
+    let hint = "[ Сенсорная кнопка Меню | 'q' - выход ]";
+    let centered_hint = center_text(hint, hint.chars().count(), cols);
+    let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_hint);
+    let _ = write!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h);
+
+    buf
+}
+
+// =========================================================================
+// MENU VIEW (6 Cards layout matching user drawing)
+// =========================================================================
+fn make_card_lines(
+    title: &str,
+    tag: &str,
+    subtitle: &str,
+    status: &str,
+    border_color: &str,
+    title_color: &str,
+) -> [String; 9] {
+    let mut lines = [
+        String::new(), String::new(), String::new(),
+        String::new(), String::new(), String::new(),
+        String::new(), String::new(), String::new(),
+    ];
+
+    // Top border
+    lines[0] = format!("{}┌──────────────────┐\x1b[0m", border_color);
+
+    // Title row
+    let t_vis = title.chars().count();
+    let tag_vis = tag.chars().count();
+    let title_line = if tag.is_empty() {
+        let sp = 18usize.saturating_sub(1 + t_vis);
+        format!(
+            "{}│\x1b[0m {}{}{}{}│\x1b[0m",
+            border_color,
+            title_color,
+            title,
+            " ".repeat(sp),
+            border_color
+        )
+    } else {
+        let sp = 18usize.saturating_sub(2 + t_vis + tag_vis);
+        format!(
+            "{}│\x1b[0m {}{}{}\x1b[1;33m{}\x1b[0m {}│\x1b[0m",
+            border_color,
+            title_color,
+            title,
+            " ".repeat(sp),
+            tag,
+            border_color
+        )
+    };
+    lines[1] = title_line;
+
+    let centered = |text: &str, color: &str| -> String {
+        let vis = text.chars().count();
+        let pad = 18usize.saturating_sub(vis) / 2;
+        let rpad = 18usize.saturating_sub(vis + pad);
+        format!(
+            "{}│\x1b[0m{}{}{}{}{}│\x1b[0m",
+            border_color,
+            " ".repeat(pad),
+            color,
+            text,
+            " ".repeat(rpad),
+            border_color
+        )
+    };
+
+    lines[2] = centered("", "");
+    lines[3] = centered("", "");
+    lines[4] = centered(subtitle, "\x1b[1;37m");
+    lines[5] = centered("", "");
+    lines[6] = centered(status, "\x1b[1;32m");
+    lines[7] = centered("", "");
+    lines[8] = format!("{}└──────────────────┘\x1b[0m", border_color);
+
+    lines
+}
+
+fn render_menu(
+    cols: usize,
+    _rows: usize,
+    bat: &BatteryInfo,
+    smoothed_current: f32,
+) -> String {
+    let now = Local::now();
+    let time_short = now.format("%H:%M").to_string();
+    let compact_time_left = estimate_compact_time_string(bat, smoothed_current);
+
+    let is_charging = bat.is_charging;
+    let (bat_color, icon) = if is_charging {
+        ("\x1b[1;32m", "⚡")
+    } else if bat.capacity <= 15 {
+        ("\x1b[1;31m", "🪫")
+    } else if bat.capacity <= 30 {
+        ("\x1b[1;33m", "🔋")
+    } else {
+        ("\x1b[1;32m", "🔋")
+    };
+
+    let mut buf = String::with_capacity(4096);
+    buf.push_str("\x1b[H"); // Cursor home
+
+    let border_h = "═".repeat(cols);
+    let border_thin = "─".repeat(cols);
+
+    // 1. Header (Status bar with Time & Battery) - Line 1
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h);
+
+    // Line 2
+    let left_header = format!(" \x1b[1;37m{}\x1b[0m  \x1b[1;33m{}\x1b[0m", time_short, compact_time_left);
+    let right_header = format!("{}{}% {}\x1b[0m ", bat_color, bat.capacity, icon);
+    let left_vis = strip_ansi_len(&left_header);
+    let right_vis = strip_ansi_len(&right_header) + 2; // +2 safety buffer for double-width emoji
+    let spaces = cols.saturating_sub(left_vis + right_vis);
+    let _ = writeln!(buf, "{}{}{}\x1b[K\r", left_header, " ".repeat(spaces), right_header);
+
+    // Line 3
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
+
+    // 2. 6 Cards Grid (2 columns x 3 rows)
+    let c0 = make_card_lines(
+        "заставка", "□", "ЭКРАН", "[Активно]",
+        "\x1b[1;36m", "\x1b[1;37m",
+    );
+    let c1 = make_card_lines(
+        "календарь", "", "СКОРО", "",
+        "\x1b[1;34m", "\x1b[1;37m",
+    );
+    let c_empty = make_card_lines(
+        "пусто", "", "-", "",
+        "\x1b[2;37m", "\x1b[2;37m",
+    );
+
+    let _ = writeln!(buf, "\x1b[K\r"); // Blank line 4
+
+    // Row 1 of cards (lines 5..13)
+    for i in 0..9 {
+        let _ = writeln!(buf, " {}   {}\x1b[K\r", c0[i], c1[i]);
+    }
+    let _ = writeln!(buf, "\x1b[K\r"); // Gap line 14
+
+    // Row 2 of cards (lines 15..23)
+    for i in 0..9 {
+        let _ = writeln!(buf, " {}   {}\x1b[K\r", c_empty[i], c_empty[i]);
+    }
+    let _ = writeln!(buf, "\x1b[K\r"); // Gap line 24
+
+    // Row 3 of cards (lines 25..33)
+    for i in 0..9 {
+        let _ = writeln!(buf, " {}   {}\x1b[K\r", c_empty[i], c_empty[i]);
+    }
+    let _ = writeln!(buf, "\x1b[K\r"); // Blank line 34
+
+    // 3. Footer Section (Battery Progress Bar as drawn)
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin); // Line 35
+
+    let bar_width = cols.saturating_sub(14).clamp(16, 28);
+    let bar = render_progress_bar(bat.capacity, bar_width);
+    let bar_display = format!("[{}]", bar);
+    let centered_bar = center_text(&format!("{}[{}]\x1b[0m", bat_color, bar), bar_display.chars().count(), cols);
+    let _ = writeln!(buf, "{}\x1b[K\r", centered_bar); // Line 36
+
+    let hint = "[ Тап «Заставка» или сенсорная кнопка «Назад» ]";
+    let centered_hint = center_text(hint, hint.chars().count(), cols);
+    let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_hint); // Line 37
+
+    let _ = write!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h); // Line 38 (NO NEWLINE on last row!)
+
+    buf
+}
+
+// =========================================================================
+// MAIN RUNTIME LOOP
+// =========================================================================
+fn main() {
+    let _raw = RawTerminal::enter();
+
+    let wakeup = Arc::new((Mutex::new(false), Condvar::new()));
+    let vibrator = Arc::new(Mutex::new(Vibrator::new()));
+    let backlight = Arc::new(Mutex::new(BacklightManager::new()));
+    let screen_state = Arc::new(RwLock::new(ScreenState::Screensaver));
+
+    let has_input_permission = spawn_input_listener(
+        Arc::clone(&backlight),
+        Arc::clone(&vibrator),
+        Arc::clone(&screen_state),
+        Arc::clone(&wakeup),
+    );
+
+    let bat_path = resolve_battery_path();
+    let initial_bat = read_battery_info(&bat_path);
+    let battery_shared = Arc::new(RwLock::new(initial_bat));
+
+    let bat_shared_clone = Arc::clone(&battery_shared);
+    let wakeup_clone = Arc::clone(&wakeup);
+    let vibrator_clone = Arc::clone(&vibrator);
+
+    // Fast charger connection monitoring loop:
+    thread::spawn(move || {
+        let mut prev_charging = {
+            if let Ok(lock) = bat_shared_clone.read() {
+                lock.is_charging
+            } else {
+                false
+            }
+        };
+
+        let mut counter = 0u32;
+
+        loop {
+            thread::sleep(Duration::from_millis(150));
+            counter += 1;
+
+            let is_charging = check_is_charging(&bat_path);
+
+            if is_charging != prev_charging {
+                if let Ok(mut v) = vibrator_clone.lock() {
+                    if is_charging {
+                        v.pulse(50, 45); // 50ms pulse on connect at 45%
+                    } else {
+                        v.pulse(30, 35); // 30ms pulse on disconnect at 35%
+                    }
+                }
+                prev_charging = is_charging;
+
+                let new_info = read_battery_info(&bat_path);
+                if let Ok(mut lock) = bat_shared_clone.write() {
+                    *lock = new_info;
+                }
+                let (lock, cvar) = &*wakeup_clone;
+                if let Ok(mut flag) = lock.lock() {
+                    *flag = true;
+                    cvar.notify_one();
+                }
+            } else if counter >= 13 {
+                counter = 0;
+                let new_info = read_battery_info(&bat_path);
+                if let Ok(mut lock) = bat_shared_clone.write() {
+                    *lock = new_info;
+                }
+                let (lock, cvar) = &*wakeup_clone;
+                if let Ok(mut flag) = lock.lock() {
+                    *flag = true;
+                    cvar.notify_one();
+                }
+            }
+        }
+    });
+
+    let mut smoother = CurrentSmoother::new();
+    let mut prev_scr = ScreenState::Screensaver;
+
+    loop {
+        match check_stdin_keys(&screen_state, &vibrator, &wakeup) {
+            StdinAction::Exit => break,
+            StdinAction::Redraw => {}
+            StdinAction::Continue => {}
+        }
+
+        let (cols, rows) = get_term_size();
+
+        let bat = if let Ok(lock) = battery_shared.read() {
+            lock.clone()
+        } else {
+            continue;
+        };
+
+        let raw_current = bat.current_now_ua.unwrap_or(0.0);
+        let smoothed_current = smoother.update(raw_current);
+
+        let (brightness_pct, can_write_bl) = if let Ok(lock) = backlight.lock() {
+            if let Some(ref b) = *lock {
+                (b.percent(), b.has_write_permission)
+            } else {
+                (100, false)
+            }
+        } else {
+            (100, false)
+        };
+
+        let current_scr = if let Ok(s) = screen_state.read() {
+            *s
+        } else {
+            ScreenState::Screensaver
+        };
+
+        if current_scr != prev_scr {
+            print!("\x1b[2J\x1b[H"); // Clean wipe on screen transition
+            stdout().flush().ok();
+            prev_scr = current_scr;
+        }
+
+        let frame_buffer = match current_scr {
+            ScreenState::Screensaver => render_screensaver(
+                cols,
+                rows,
+                &bat,
+                smoothed_current,
+                brightness_pct,
+                has_input_permission,
+                can_write_bl,
+            ),
+            ScreenState::Menu => render_menu(
+                cols,
+                rows,
+                &bat,
+                smoothed_current,
+            ),
+        };
+
+        // Atomic flush of entire screen buffer
+        print!("{}", frame_buffer);
+        stdout().flush().ok();
+
+        // High-precision event-driven wait
+        let millis_now = Local::now().timestamp_subsec_millis();
+        let wait_ms = (1000 - millis_now as u64).clamp(50, 1000);
+
+        let (lock, cvar) = &*wakeup;
+        if let Ok(mut flag) = lock.lock() {
+            if !*flag {
+                let _ = cvar.wait_timeout(flag, Duration::from_millis(wait_ms));
+            } else {
+                *flag = false;
+            }
+        }
+    }
+}
