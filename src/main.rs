@@ -401,24 +401,27 @@ impl Vibrator {
         if strength_pct == 0 {
             return;
         }
-        // Monotonically scales both duration (21ms -> 55ms) and power (52% -> 100%)
-        let dur = 20 + ((strength_pct as u32 * 35) / 100) as u16;
-        let eff_pct = (50 + ((strength_pct as u32 * 50) / 100)).min(100) as u8;
-        self.pulse(dur, eff_pct);
+        // Slightly softer and crisper than the old 55ms: 42ms at full power
+        self.pulse(42, 100);
     }
 
-    fn pulse_scaled(&mut self, duration_ms: u16, base_pct: u8, global_strength: u8) {
+    fn pulse_scaled(&mut self, duration_ms: u16, _base_pct: u8, global_strength: u8) {
         if global_strength == 0 {
             return;
         }
 
-        // Monotonically scales duration: from duration_ms * 0.8 up to duration_ms * 1.5, minimum 22ms
-        let dur = ((duration_ms as u32 * (80 + (global_strength as u32 * 70) / 100)) / 100).max(22) as u16;
+        // Calibrated tactile feedback for Redmi 2 ERM motor:
+        // Always 100% PWM so the motor immediately overcomes rotor static friction.
+        // Duration tuned to feel crisp and distinct without prolonged buzzing:
+        let dur = if duration_ms <= 26 {
+            40 // Standard touchscreen tap feedback: crisp and clear
+        } else if duration_ms <= 30 {
+            44 // Navigation & capacitive buttons: solid tactile click
+        } else {
+            duration_ms.min(55)
+        };
 
-        // Monotonically scales power in active ERM motor range (50% -> 100%):
-        let eff_pct = (50 + ((global_strength as u32 * 50) / 100) * base_pct as u32 / 35).min(100) as u8;
-
-        self.pulse(dur, eff_pct);
+        self.pulse(dur, 100);
     }
 }
 
@@ -768,7 +771,16 @@ fn spawn_input_listener(
                                             }
                                             // Active Screen area (0 <= Y <= 1280)
                                             else if cur_y <= 1280 {
-                                                if cur_scr == ScreenState::Menu {
+                                                if cur_scr == ScreenState::Screensaver {
+                                                    // Tapping anywhere on screensaver opens Menu with tactile feedback
+                                                    if let Ok(mut s) = screen.write() {
+                                                        *s = ScreenState::Menu;
+                                                    }
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.pulse_scaled(26, 30, global_v);
+                                                    }
+                                                    changed = true;
+                                                } else if cur_scr == ScreenState::Menu {
                                                     // Menu screen tile taps
                                                     let tile_idx = if cur_y <= 480 {
                                                         if cur_x <= 360 { 0 } else { 1 }
@@ -805,7 +817,8 @@ fn spawn_input_listener(
                                                     // Settings screen interaction
                                                     if cur_y >= 160 && cur_y <= 270 {
                                                         // 1. Vibration control: Toggle ON/OFF
-                                                        let new_v = if let Ok(mut c) = config.write() {
+                                                        let was_or_is_enabled = if let Ok(mut c) = config.write() {
+                                                            let prev = c.vibration_enabled;
                                                             if cur_x < 360 {
                                                                 c.vibration_enabled = true;
                                                             } else {
@@ -813,13 +826,13 @@ fn spawn_input_listener(
                                                             }
                                                             c.vibration_strength = c.effective_vibration();
                                                             c.save();
-                                                            c.vibration_strength
+                                                            prev || c.vibration_enabled
                                                         } else {
-                                                            100
+                                                            true
                                                         };
-                                                        if new_v > 0 {
+                                                        if was_or_is_enabled {
                                                             if let Ok(mut v) = vib.lock() {
-                                                                v.test_pulse(new_v);
+                                                                v.test_pulse(100);
                                                             }
                                                         }
                                                         changed = true;
@@ -854,7 +867,7 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 880 && cur_y <= 1150 {
+                                                    } else if cur_y > 880 && cur_y <= 1280 {
                                                         // 4. [ ← Сохранить и в Меню ] button
                                                         if let Ok(mut s) = screen.write() {
                                                             *s = ScreenState::Menu;
