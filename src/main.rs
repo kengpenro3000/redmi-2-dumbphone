@@ -66,6 +66,8 @@ impl TileFunction {
 
 #[derive(Clone, Debug)]
 struct AppConfig {
+    vibration_enabled: bool,
+    vibration_preset: u8, // 1..=5
     vibration_strength: u8,
     initial_screen: ScreenState,
     tiles: [TileFunction; 6],
@@ -90,9 +92,30 @@ fn get_config_path() -> PathBuf {
 }
 
 impl AppConfig {
+    fn preset_pct(preset: u8) -> u8 {
+        match preset {
+            1 => 20,
+            2 => 40,
+            3 => 60,
+            4 => 80,
+            5 => 100,
+            _ => 60,
+        }
+    }
+
+    fn effective_vibration(&self) -> u8 {
+        if !self.vibration_enabled {
+            0
+        } else {
+            Self::preset_pct(self.vibration_preset)
+        }
+    }
+
     fn default() -> Self {
         Self {
-            vibration_strength: 35,
+            vibration_enabled: true,
+            vibration_preset: 3, // Default: preset 3 (60%)
+            vibration_strength: 60,
             initial_screen: ScreenState::Screensaver,
             tiles: [
                 TileFunction::Screensaver,
@@ -118,9 +141,28 @@ impl AppConfig {
                     let k = k.trim();
                     let v = v.trim();
                     match k {
+                        "vibration_enabled" => {
+                            cfg.vibration_enabled = v.eq_ignore_ascii_case("true") || v == "1";
+                        }
+                        "vibration_preset" => {
+                            if let Ok(val) = v.parse::<u8>() {
+                                cfg.vibration_preset = val.clamp(1, 5);
+                            }
+                        }
                         "vibration_strength" => {
                             if let Ok(val) = v.parse::<u8>() {
-                                cfg.vibration_strength = val.clamp(0, 100);
+                                if val == 0 {
+                                    cfg.vibration_enabled = false;
+                                } else {
+                                    cfg.vibration_enabled = true;
+                                    cfg.vibration_preset = match val {
+                                        0..=29 => 1,
+                                        30..=49 => 2,
+                                        50..=69 => 3,
+                                        70..=89 => 4,
+                                        _ => 5,
+                                    };
+                                }
                             }
                         }
                         "initial_screen" => {
@@ -141,14 +183,17 @@ impl AppConfig {
                 }
             }
         }
+        cfg.vibration_strength = cfg.effective_vibration();
         cfg
     }
 
     fn save(&self) {
         let path = get_config_path();
         let content = format!(
-            "vibration_strength={}\ninitial_screen={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
-            self.vibration_strength,
+            "vibration_enabled={}\nvibration_preset={}\nvibration_strength={}\ninitial_screen={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
+            self.vibration_enabled,
+            self.vibration_preset,
+            self.effective_vibration(),
             match self.initial_screen {
                 ScreenState::Menu => "Menu",
                 _ => "Screensaver",
@@ -588,25 +633,41 @@ fn spawn_input_listener(
                                     if ev.value == 1 || ev.value == 2 {
                                         let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
                                         if cur_scr == ScreenState::Settings {
-                                            // In Settings screen: volume buttons adjust vibration strength with immediate test pulse
+                                            // In Settings screen: volume buttons cycle through 5 presets and off
                                             if ev.code == 115 {
                                                 let new_v = if let Ok(mut c) = config.write() {
-                                                    c.vibration_strength = (c.vibration_strength + 5).min(100);
+                                                    if !c.vibration_enabled {
+                                                        c.vibration_enabled = true;
+                                                    } else if c.vibration_preset < 5 {
+                                                        c.vibration_preset += 1;
+                                                    }
+                                                    c.vibration_strength = c.effective_vibration();
                                                     c.save();
                                                     c.vibration_strength
-                                                } else { 35 };
-                                                if let Ok(mut v) = vib.lock() {
-                                                    v.test_pulse(new_v);
+                                                } else { 60 };
+                                                if new_v > 0 {
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.test_pulse(new_v);
+                                                    }
                                                 }
                                                 changed = true;
                                             } else if ev.code == 114 {
                                                 let new_v = if let Ok(mut c) = config.write() {
-                                                    c.vibration_strength = c.vibration_strength.saturating_sub(5);
+                                                    if c.vibration_enabled {
+                                                        if c.vibration_preset > 1 {
+                                                            c.vibration_preset -= 1;
+                                                        } else {
+                                                            c.vibration_enabled = false;
+                                                        }
+                                                    }
+                                                    c.vibration_strength = c.effective_vibration();
                                                     c.save();
                                                     c.vibration_strength
-                                                } else { 35 };
-                                                if let Ok(mut v) = vib.lock() {
-                                                    v.test_pulse(new_v);
+                                                } else { 0 };
+                                                if new_v > 0 {
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.test_pulse(new_v);
+                                                    }
                                                 }
                                                 changed = true;
                                             }
@@ -786,33 +847,42 @@ fn spawn_input_listener(
                                                     }
                                                 } else if cur_scr == ScreenState::Settings {
                                                     // Settings screen interaction
-                                                    if cur_y >= 180 && cur_y <= 320 {
-                                                        // 1. Vibration control: [-] [████ 35%] [+]
+                                                    if cur_y >= 160 && cur_y <= 330 {
+                                                        // 1. Vibration control: Toggle ON/OFF and 5 Presets
                                                         let new_v = if let Ok(mut c) = config.write() {
-                                                            if cur_x < 240 {
-                                                                // [-] button
-                                                                c.vibration_strength = c.vibration_strength.saturating_sub(5);
-                                                            } else if cur_x > 480 {
-                                                                // [+] button
-                                                                c.vibration_strength = (c.vibration_strength + 5).min(100);
+                                                            if cur_y <= 245 {
+                                                                // Row 1: [ Вкл ] / [ Выкл ]
+                                                                if cur_x < 360 {
+                                                                    c.vibration_enabled = true;
+                                                                } else {
+                                                                    c.vibration_enabled = false;
+                                                                }
                                                             } else {
-                                                                // Center tap: cycle presets 0 -> 20 -> 35 -> 50 -> 75 -> 100 -> 0
-                                                                c.vibration_strength = match c.vibration_strength {
-                                                                    0..=10 => 20,
-                                                                    11..=25 => 35,
-                                                                    26..=40 => 50,
-                                                                    41..=60 => 75,
-                                                                    61..=85 => 100,
-                                                                    _ => 0,
+                                                                // Row 2: 5 Presets: [ 1 ] [ 2 ] [ 3 ] [ 4 ] [ 5 ]
+                                                                c.vibration_enabled = true;
+                                                                let preset = if cur_x < 150 {
+                                                                    1
+                                                                } else if cur_x < 290 {
+                                                                    2
+                                                                } else if cur_x < 430 {
+                                                                    3
+                                                                } else if cur_x < 570 {
+                                                                    4
+                                                                } else {
+                                                                    5
                                                                 };
+                                                                c.vibration_preset = preset;
                                                             }
+                                                            c.vibration_strength = c.effective_vibration();
                                                             c.save();
                                                             c.vibration_strength
                                                         } else {
-                                                            35
+                                                            60
                                                         };
-                                                        if let Ok(mut v) = vib.lock() {
-                                                            v.test_pulse(new_v);
+                                                        if new_v > 0 {
+                                                            if let Ok(mut v) = vib.lock() {
+                                                                v.test_pulse(new_v);
+                                                            }
                                                         }
                                                         changed = true;
                                                     } else if cur_y > 320 && cur_y <= 440 {
@@ -1189,12 +1259,19 @@ fn check_stdin_keys(
                             return StdinAction::Redraw;
                         } else if c == b'+' || c == b'=' {
                             let new_v = if let Ok(mut cfg) = config.write() {
-                                cfg.vibration_strength = (cfg.vibration_strength + 5).min(100);
+                                if !cfg.vibration_enabled {
+                                    cfg.vibration_enabled = true;
+                                } else if cfg.vibration_preset < 5 {
+                                    cfg.vibration_preset += 1;
+                                }
+                                cfg.vibration_strength = cfg.effective_vibration();
                                 cfg.save();
                                 cfg.vibration_strength
-                            } else { 35 };
-                            if let Ok(mut v) = vib.lock() {
-                                v.test_pulse(new_v);
+                            } else { 60 };
+                            if new_v > 0 {
+                                if let Ok(mut v) = vib.lock() {
+                                    v.test_pulse(new_v);
+                                }
                             }
                             let (lock, cvar) = &**wakeup;
                             if let Ok(mut flag) = lock.lock() {
@@ -1204,12 +1281,39 @@ fn check_stdin_keys(
                             return StdinAction::Redraw;
                         } else if c == b'-' || c == b'_' {
                             let new_v = if let Ok(mut cfg) = config.write() {
-                                cfg.vibration_strength = cfg.vibration_strength.saturating_sub(5);
+                                if cfg.vibration_enabled {
+                                    if cfg.vibration_preset > 1 {
+                                        cfg.vibration_preset -= 1;
+                                    } else {
+                                        cfg.vibration_enabled = false;
+                                    }
+                                }
+                                cfg.vibration_strength = cfg.effective_vibration();
                                 cfg.save();
                                 cfg.vibration_strength
-                            } else { 35 };
-                            if let Ok(mut v) = vib.lock() {
-                                v.test_pulse(new_v);
+                            } else { 0 };
+                            if new_v > 0 {
+                                if let Ok(mut v) = vib.lock() {
+                                    v.test_pulse(new_v);
+                                }
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
+                        } else if c == b'v' || c == b'V' {
+                            let new_v = if let Ok(mut cfg) = config.write() {
+                                cfg.vibration_enabled = !cfg.vibration_enabled;
+                                cfg.vibration_strength = cfg.effective_vibration();
+                                cfg.save();
+                                cfg.vibration_strength
+                            } else { 0 };
+                            if new_v > 0 {
+                                if let Ok(mut v) = vib.lock() {
+                                    v.test_pulse(new_v);
+                                }
                             }
                             let (lock, cvar) = &**wakeup;
                             if let Ok(mut flag) = lock.lock() {
@@ -1708,36 +1812,50 @@ fn render_settings(
     let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
 
     // Line 6: Section 1 Header
-    let _ = writeln!(buf, " \x1b[1;36m▶ 1. СИЛА ВИБРАЦИИ:\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, " \x1b[1;36m▶ 1. ВИБРООТКЛИК:\x1b[0m\x1b[K\r");
 
-    // Line 7: Vibration control bar: [-] [██████░░░░ 35%] [+]
-    let vib_pct = cfg.vibration_strength;
-    let vib_bar_w = 12;
-    let filled_w = ((vib_pct as usize * vib_bar_w) + 50) / 100;
-    let mut vbar = String::with_capacity(vib_bar_w * 4);
-    for i in 0..vib_bar_w {
-        if i < filled_w {
-            vbar.push('█');
-        } else {
-            vbar.push('░');
-        }
-    }
-    let vib_status = if vib_pct == 0 {
-        "ВЫКЛ".to_string()
+    // Line 7: Toggle ON / OFF buttons
+    let on_btn = if cfg.vibration_enabled {
+        "\x1b[1;32m[ ● Вкл ]\x1b[0m"
     } else {
-        format!("{:>3}%", vib_pct)
+        "\x1b[2;37m[ ○ Вкл ]\x1b[0m"
+    };
+    let off_btn = if !cfg.vibration_enabled {
+        "\x1b[1;31m[ ● Выкл ]\x1b[0m"
+    } else {
+        "\x1b[2;37m[ ○ Выкл ]\x1b[0m"
+    };
+    let _ = writeln!(buf, "   {}   {}\x1b[K\r", on_btn, off_btn);
+
+    // Line 8: 5 Presets buttons: [ 1 ] [ 2 ] [ 3 ] [ 4 ] [ 5 ]
+    let p_btn = |num: u8| -> String {
+        if cfg.vibration_enabled && cfg.vibration_preset == num {
+            format!("\x1b[1;33m[● {}]\x1b[0m", num)
+        } else if cfg.vibration_enabled {
+            format!("[ {} ]", num)
+        } else {
+            format!("\x1b[2;37m[ {} ]\x1b[0m", num)
+        }
     };
     let _ = writeln!(
         buf,
-        "   \x1b[1;37m[\x1b[1;31m − \x1b[1;37m]\x1b[0m  \x1b[1;33m[{} {}]\x1b[0m  \x1b[1;37m[\x1b[1;32m + \x1b[1;37m]\x1b[0m\x1b[K\r",
-        vbar, vib_status
+        "   Сила: {} {} {} {} {}\x1b[K\r",
+        p_btn(1), p_btn(2), p_btn(3), p_btn(4), p_btn(5)
     );
 
-    // Line 8: Hint for vibration
-    let _ = writeln!(buf, "   \x1b[2;37m(Тап [−]/[+] шагает по 5%; центр — пресеты)\x1b[0m\x1b[K\r");
-
-    // Line 9: Gap
-    let _ = writeln!(buf, "\x1b[K\r");
+    // Line 9: Status / Hint
+    if cfg.vibration_enabled {
+        let label = match cfg.vibration_preset {
+            1 => "Пресет 1: 20% (Мин)",
+            2 => "Пресет 2: 40% (Слабая)",
+            3 => "Пресет 3: 60% (Средняя)",
+            4 => "Пресет 4: 80% (Сильная)",
+            _ => "Пресет 5: 100% (Макс)",
+        };
+        let _ = writeln!(buf, "   \x1b[2;37m({} | Громкость: ±)\x1b[0m\x1b[K\r", label);
+    } else {
+        let _ = writeln!(buf, "   \x1b[2;31m(Вибрация выключена во всей системе)\x1b[0m\x1b[K\r");
+    }
 
     // Line 10: Section 2 Header
     let _ = writeln!(buf, " \x1b[1;36m▶ 2. НАЧАЛЬНЫЙ ЭКРАН (СТАРТ):\x1b[0m\x1b[K\r");
