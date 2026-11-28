@@ -9,12 +9,159 @@ use chrono::Local;
 use std::fmt::Write as FmtWrite;
 
 // =========================================================================
-// SCREEN STATE MANAGEMENT
+// SCREEN STATE & CONFIG MANAGEMENT
 // =========================================================================
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum ScreenState {
     Screensaver,
     Menu,
+    Settings,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum TileFunction {
+    Screensaver,
+    Calendar,
+    Settings,
+    Empty,
+}
+
+impl TileFunction {
+    fn label(&self) -> &'static str {
+        match self {
+            TileFunction::Screensaver => "Заставка",
+            TileFunction::Calendar => "Календарь",
+            TileFunction::Settings => "Настройки",
+            TileFunction::Empty => "Пусто",
+        }
+    }
+
+    fn next(&self) -> Self {
+        match self {
+            TileFunction::Screensaver => TileFunction::Calendar,
+            TileFunction::Calendar => TileFunction::Settings,
+            TileFunction::Settings => TileFunction::Empty,
+            TileFunction::Empty => TileFunction::Screensaver,
+        }
+    }
+
+    fn to_str(&self) -> &'static str {
+        match self {
+            TileFunction::Screensaver => "screensaver",
+            TileFunction::Calendar => "calendar",
+            TileFunction::Settings => "settings",
+            TileFunction::Empty => "empty",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "screensaver" | "заставка" => TileFunction::Screensaver,
+            "calendar" | "календарь" => TileFunction::Calendar,
+            "settings" | "настройки" => TileFunction::Settings,
+            _ => TileFunction::Empty,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AppConfig {
+    vibration_strength: u8,
+    initial_screen: ScreenState,
+    tiles: [TileFunction; 6],
+}
+
+fn get_config_path() -> PathBuf {
+    if Path::new("/home/keng").exists() {
+        let p = PathBuf::from("/home/keng/.config/phone-dashboard/config.ini");
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        return p;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".config/phone-dashboard/config.ini");
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        return p;
+    }
+    PathBuf::from("/etc/phone-dashboard.ini")
+}
+
+impl AppConfig {
+    fn default() -> Self {
+        Self {
+            vibration_strength: 35,
+            initial_screen: ScreenState::Screensaver,
+            tiles: [
+                TileFunction::Screensaver,
+                TileFunction::Calendar,
+                TileFunction::Settings,
+                TileFunction::Empty,
+                TileFunction::Empty,
+                TileFunction::Empty,
+            ],
+        }
+    }
+
+    fn load() -> Self {
+        let mut cfg = Self::default();
+        let path = get_config_path();
+        if let Ok(content) = fs::read_to_string(path) {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    match k {
+                        "vibration_strength" => {
+                            if let Ok(val) = v.parse::<u8>() {
+                                cfg.vibration_strength = val.clamp(0, 100);
+                            }
+                        }
+                        "initial_screen" => {
+                            if v.eq_ignore_ascii_case("menu") {
+                                cfg.initial_screen = ScreenState::Menu;
+                            } else {
+                                cfg.initial_screen = ScreenState::Screensaver;
+                            }
+                        }
+                        "tile_0" => cfg.tiles[0] = TileFunction::from_str(v),
+                        "tile_1" => cfg.tiles[1] = TileFunction::from_str(v),
+                        "tile_2" => cfg.tiles[2] = TileFunction::from_str(v),
+                        "tile_3" => cfg.tiles[3] = TileFunction::from_str(v),
+                        "tile_4" => cfg.tiles[4] = TileFunction::from_str(v),
+                        "tile_5" => cfg.tiles[5] = TileFunction::from_str(v),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cfg
+    }
+
+    fn save(&self) {
+        let path = get_config_path();
+        let content = format!(
+            "vibration_strength={}\ninitial_screen={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
+            self.vibration_strength,
+            match self.initial_screen {
+                ScreenState::Menu => "Menu",
+                _ => "Screensaver",
+            },
+            self.tiles[0].to_str(),
+            self.tiles[1].to_str(),
+            self.tiles[2].to_str(),
+            self.tiles[3].to_str(),
+            self.tiles[4].to_str(),
+            self.tiles[5].to_str(),
+        );
+        let _ = fs::write(path, content);
+    }
 }
 
 // =========================================================================
@@ -234,6 +381,18 @@ impl Vibrator {
             );
         }
     }
+
+    fn pulse_scaled(&mut self, duration_ms: u16, base_pct: u8, global_strength: u8) {
+        if global_strength == 0 {
+            return;
+        }
+        let eff = if global_strength == 35 {
+            base_pct
+        } else {
+            ((base_pct as u32 * global_strength as u32) / 35).clamp(1, 100) as u8
+        };
+        self.pulse(duration_ms, eff);
+    }
 }
 
 // =========================================================================
@@ -305,6 +464,7 @@ fn spawn_input_listener(
     vib: Arc<Mutex<Vibrator>>,
     screen: Arc<RwLock<ScreenState>>,
     wakeup: Arc<(Mutex<bool>, Condvar)>,
+    config: Arc<RwLock<AppConfig>>,
 ) -> bool {
     let mut fds = Vec::new();
     if let Ok(entries) = fs::read_dir("/dev/input") {
@@ -380,7 +540,6 @@ fn spawn_input_listener(
                                     last_touch_time = now;
                                     if ev.code == 0x35 {
                                         // ABS_MT_POSITION_X: only update on positive coordinate
-                                        // (ft5x06 sends val=0 for inactive slot 1, which must be ignored!)
                                         if ev.value > 0 {
                                             cur_x = ev.value;
                                             if !tracking_active {
@@ -415,64 +574,90 @@ fn spawn_input_listener(
                                 else if ev.type_ == 1 {
                                     // Volume buttons
                                     if ev.value == 1 || ev.value == 2 {
-                                        if ev.code == 115 {
-                                            // KEY_VOLUMEUP
-                                            if let Ok(mut lock) = bl.lock() {
-                                                if let Some(ref mut b) = *lock {
-                                                    b.adjust(1);
-                                                    changed = true;
+                                        let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
+                                        if cur_scr == ScreenState::Settings {
+                                            // In Settings screen: volume buttons adjust vibration strength
+                                            if ev.code == 115 {
+                                                let new_v = if let Ok(mut c) = config.write() {
+                                                    c.vibration_strength = (c.vibration_strength + 5).min(100);
+                                                    c.save();
+                                                    c.vibration_strength
+                                                } else { 35 };
+                                                if let Ok(mut v) = vib.lock() {
+                                                    v.pulse(18, new_v);
                                                 }
-                                            }
-                                            if let Ok(mut v) = vib.lock() {
-                                                v.pulse(14, 30);
-                                            }
-                                        } else if ev.code == 114 {
-                                            // KEY_VOLUMEDOWN
-                                            if let Ok(mut lock) = bl.lock() {
-                                                if let Some(ref mut b) = *lock {
-                                                    b.adjust(-1);
-                                                    changed = true;
-                                                }
-                                            }
-                                            if let Ok(mut v) = vib.lock() {
-                                                v.pulse(14, 30);
-                                            }
-                                        }
-                                        // Discrete KEY_MENU (code 139) or KEY_APPSELECT (code 580)
-                                        else if ev.code == 139 || ev.code == 580 || ev.code == 217 {
-                                            let cur_scr = if let Ok(s) = screen.read() {
-                                                *s
-                                            } else {
-                                                ScreenState::Screensaver
-                                            };
-                                            let next_scr = match cur_scr {
-                                                ScreenState::Screensaver => ScreenState::Menu,
-                                                ScreenState::Menu => ScreenState::Screensaver,
-                                            };
-                                            if let Ok(mut s) = screen.write() {
-                                                *s = next_scr;
-                                            }
-                                            if let Ok(mut v) = vib.lock() {
-                                                v.pulse(18, 35);
-                                            }
-                                            changed = true;
-                                        }
-                                        // Discrete KEY_BACK (158) or KEY_HOMEPAGE (172)
-                                        else if ev.code == 158 || ev.code == 172 {
-                                            let cur_scr = if let Ok(s) = screen.read() {
-                                                *s
-                                            } else {
-                                                ScreenState::Screensaver
-                                            };
-                                            if cur_scr == ScreenState::Menu {
-                                                if let Ok(mut s) = screen.write() {
-                                                    *s = ScreenState::Screensaver;
+                                                changed = true;
+                                            } else if ev.code == 114 {
+                                                let new_v = if let Ok(mut c) = config.write() {
+                                                    c.vibration_strength = c.vibration_strength.saturating_sub(5);
+                                                    c.save();
+                                                    c.vibration_strength
+                                                } else { 35 };
+                                                if let Ok(mut v) = vib.lock() {
+                                                    v.pulse(18, new_v);
                                                 }
                                                 changed = true;
                                             }
-                                            if let Ok(mut v) = vib.lock() {
-                                                v.pulse(18, 35);
+                                        } else {
+                                            // In Screensaver or Menu: volume buttons adjust backlight brightness
+                                            let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+                                            if ev.code == 115 {
+                                                if let Ok(mut lock) = bl.lock() {
+                                                    if let Some(ref mut b) = *lock {
+                                                        b.adjust(1);
+                                                        changed = true;
+                                                    }
+                                                }
+                                                if let Ok(mut v) = vib.lock() {
+                                                    v.pulse_scaled(14, 30, global_v);
+                                                }
+                                            } else if ev.code == 114 {
+                                                if let Ok(mut lock) = bl.lock() {
+                                                    if let Some(ref mut b) = *lock {
+                                                        b.adjust(-1);
+                                                        changed = true;
+                                                    }
+                                                }
+                                                if let Ok(mut v) = vib.lock() {
+                                                    v.pulse_scaled(14, 30, global_v);
+                                                }
                                             }
+                                        }
+                                    }
+                                    // Discrete KEY_MENU (139) / KEY_APPSELECT (580)
+                                    else if ev.code == 139 || ev.code == 580 || ev.code == 217 {
+                                        let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
+                                        let next_scr = match cur_scr {
+                                            ScreenState::Screensaver => ScreenState::Menu,
+                                            ScreenState::Menu => ScreenState::Screensaver,
+                                            ScreenState::Settings => ScreenState::Menu,
+                                        };
+                                        if let Ok(mut s) = screen.write() {
+                                            *s = next_scr;
+                                        }
+                                        let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+                                        if let Ok(mut v) = vib.lock() {
+                                            v.pulse_scaled(18, 35, global_v);
+                                        }
+                                        changed = true;
+                                    }
+                                    // Discrete KEY_BACK (158) / KEY_HOMEPAGE (172)
+                                    else if ev.code == 158 || ev.code == 172 {
+                                        let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
+                                        let next_scr = match cur_scr {
+                                            ScreenState::Settings => ScreenState::Menu,
+                                            ScreenState::Menu => ScreenState::Screensaver,
+                                            ScreenState::Screensaver => ScreenState::Screensaver,
+                                        };
+                                        if cur_scr != next_scr {
+                                            if let Ok(mut s) = screen.write() {
+                                                *s = next_scr;
+                                            }
+                                            changed = true;
+                                        }
+                                        let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+                                        if let Ok(mut v) = vib.lock() {
+                                            v.pulse_scaled(18, 35, global_v);
                                         }
                                     }
 
@@ -505,73 +690,159 @@ fn spawn_input_listener(
                                                 ScreenState::Screensaver
                                             };
 
-                                            // Redmi 2 Bottom Capacitive Buttons area: strictly below LCD (Y >= 1300, hardware sends Y = 1344)
-                                            // Does NOT overlap with the active screen (0..1280)
+                                            let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+
+                                            // Redmi 2 Bottom Capacitive Buttons area (Y >= 1300, hardware sends Y = 1344)
                                             if cur_y >= 1300 {
                                                 if cur_x < 260 {
                                                     // Capacitive [MENU] button (Left, center X = 160)
                                                     let next_scr = match cur_scr {
                                                         ScreenState::Screensaver => ScreenState::Menu,
                                                         ScreenState::Menu => ScreenState::Screensaver,
+                                                        ScreenState::Settings => ScreenState::Menu,
                                                     };
                                                     if let Ok(mut s) = screen.write() {
                                                         *s = next_scr;
                                                     }
                                                     if let Ok(mut v) = vib.lock() {
-                                                        v.pulse(18, 35); // Crisp, subtle 18ms click at 35% force
+                                                        v.pulse_scaled(18, 35, global_v);
                                                     }
                                                     changed = true;
                                                 } else if cur_x <= 460 {
                                                     // Capacitive [HOME] button (Center, center X = 360)
-                                                    if cur_scr == ScreenState::Menu {
+                                                    if cur_scr != ScreenState::Screensaver {
                                                         if let Ok(mut s) = screen.write() {
                                                             *s = ScreenState::Screensaver;
                                                         }
                                                         changed = true;
                                                     }
                                                     if let Ok(mut v) = vib.lock() {
-                                                        v.pulse(18, 35);
+                                                        v.pulse_scaled(18, 35, global_v);
                                                     }
                                                 } else {
                                                     // Capacitive [BACK] button (Right, center X = 560)
-                                                    if cur_scr == ScreenState::Menu {
+                                                    let next_scr = match cur_scr {
+                                                        ScreenState::Settings => ScreenState::Menu,
+                                                        ScreenState::Menu => ScreenState::Screensaver,
+                                                        ScreenState::Screensaver => ScreenState::Screensaver,
+                                                    };
+                                                    if cur_scr != next_scr {
                                                         if let Ok(mut s) = screen.write() {
-                                                            *s = ScreenState::Screensaver;
+                                                            *s = next_scr;
                                                         }
                                                         changed = true;
                                                     }
                                                     if let Ok(mut v) = vib.lock() {
-                                                        v.pulse(18, 35);
+                                                        v.pulse_scaled(18, 35, global_v);
                                                     }
                                                 }
                                             }
                                             // Active Screen area (0 <= Y <= 1280)
                                             else if cur_y <= 1280 {
                                                 if cur_scr == ScreenState::Menu {
-                                                    if cur_x <= 360 && cur_y <= 480 {
-                                                        // Tap on top-left tile: "заставка"
-                                                        if let Ok(mut s) = screen.write() {
-                                                            *s = ScreenState::Screensaver;
+                                                    // Menu screen tile taps
+                                                    let tile_idx = if cur_y <= 480 {
+                                                        if cur_x <= 360 { 0 } else { 1 }
+                                                    } else if cur_y <= 880 {
+                                                        if cur_x <= 360 { 2 } else { 3 }
+                                                    } else {
+                                                        if cur_x <= 360 { 4 } else { 5 }
+                                                    };
+                                                    let tile_func = if let Ok(c) = config.read() {
+                                                        c.tiles[tile_idx]
+                                                    } else {
+                                                        TileFunction::Empty
+                                                    };
+
+                                                    match tile_func {
+                                                        TileFunction::Screensaver => {
+                                                            if let Ok(mut s) = screen.write() {
+                                                                *s = ScreenState::Screensaver;
+                                                            }
+                                                            changed = true;
                                                         }
+                                                        TileFunction::Settings => {
+                                                            if let Ok(mut s) = screen.write() {
+                                                                *s = ScreenState::Settings;
+                                                            }
+                                                            changed = true;
+                                                        }
+                                                        TileFunction::Calendar | TileFunction::Empty => {}
+                                                    }
+                                                    if let Ok(mut v) = vib.lock() {
+                                                        v.pulse_scaled(12, 25, global_v);
+                                                    }
+                                                } else if cur_scr == ScreenState::Settings {
+                                                    // Settings screen interaction
+                                                    if cur_y >= 180 && cur_y <= 320 {
+                                                        // 1. Vibration control: [-] [████ 35%] [+]
+                                                        let new_v = if let Ok(mut c) = config.write() {
+                                                            if cur_x < 240 {
+                                                                // [-] button
+                                                                c.vibration_strength = c.vibration_strength.saturating_sub(5);
+                                                            } else if cur_x > 480 {
+                                                                // [+] button
+                                                                c.vibration_strength = (c.vibration_strength + 5).min(100);
+                                                            } else {
+                                                                // Center tap: cycle presets 0 -> 20 -> 35 -> 50 -> 75 -> 100 -> 0
+                                                                c.vibration_strength = match c.vibration_strength {
+                                                                    0..=10 => 20,
+                                                                    11..=25 => 35,
+                                                                    26..=40 => 50,
+                                                                    41..=60 => 75,
+                                                                    61..=85 => 100,
+                                                                    _ => 0,
+                                                                };
+                                                            }
+                                                            c.save();
+                                                            c.vibration_strength
+                                                        } else {
+                                                            35
+                                                        };
                                                         if let Ok(mut v) = vib.lock() {
-                                                            v.pulse(12, 25); // Instantaneous, light 12ms tap at 25%
+                                                            v.pulse(18, new_v); // Immediate feedback pulse at the exact new strength!
                                                         }
                                                         changed = true;
-                                                    } else if cur_x > 360 && cur_y <= 480 {
-                                                        // Tap on "календарь" tile
-                                                        if let Ok(mut v) = vib.lock() {
-                                                            v.pulse(12, 25);
+                                                    } else if cur_y > 320 && cur_y <= 440 {
+                                                        // 2. Initial Screen: [ Заставка ] [ Меню ]
+                                                        if let Ok(mut c) = config.write() {
+                                                            if cur_x < 360 {
+                                                                c.initial_screen = ScreenState::Screensaver;
+                                                            } else {
+                                                                c.initial_screen = ScreenState::Menu;
+                                                            }
+                                                            c.save();
                                                         }
-                                                    } else if cur_x <= 360 && cur_y > 480 && cur_y <= 880 {
-                                                        // Tap on "настройки" tile (icon only)
                                                         if let Ok(mut v) = vib.lock() {
-                                                            v.pulse(12, 25);
+                                                            v.pulse_scaled(14, 30, global_v);
                                                         }
-                                                    } else {
-                                                        // Tap on other tiles
+                                                        changed = true;
+                                                    } else if cur_y > 440 && cur_y <= 880 {
+                                                        // 3. Tile mapping (2x3 grid)
+                                                        let slot_idx = if cur_y <= 580 {
+                                                            if cur_x < 360 { 0 } else { 1 }
+                                                        } else if cur_y <= 730 {
+                                                            if cur_x < 360 { 2 } else { 3 }
+                                                        } else {
+                                                            if cur_x < 360 { 4 } else { 5 }
+                                                        };
+                                                        if let Ok(mut c) = config.write() {
+                                                            c.tiles[slot_idx] = c.tiles[slot_idx].next();
+                                                            c.save();
+                                                        }
                                                         if let Ok(mut v) = vib.lock() {
-                                                            v.pulse(10, 20);
+                                                            v.pulse_scaled(12, 25, global_v);
                                                         }
+                                                        changed = true;
+                                                    } else if cur_y > 880 && cur_y <= 1150 {
+                                                        // 4. [ ← Сохранить и в Меню ] button
+                                                        if let Ok(mut s) = screen.write() {
+                                                            *s = ScreenState::Menu;
+                                                        }
+                                                        if let Ok(mut v) = vib.lock() {
+                                                            v.pulse_scaled(18, 35, global_v);
+                                                        }
+                                                        changed = true;
                                                     }
                                                 }
                                             }
@@ -845,6 +1116,7 @@ fn check_stdin_keys(
     screen: &Arc<RwLock<ScreenState>>,
     vib: &Arc<Mutex<Vibrator>>,
     wakeup: &Arc<(Mutex<bool>, Condvar)>,
+    config: &Arc<RwLock<AppConfig>>,
 ) -> StdinAction {
     let mut buf = [0u8; 32];
     unsafe {
@@ -861,29 +1133,111 @@ fn check_stdin_keys(
                     if c == b'q' || c == b'Q' || c == 3 {
                         return StdinAction::Exit;
                     }
-                    // 'm' or 'M': toggle Menu / Screensaver (useful for remote testing)
-                    if c == b'm' || c == b'M' {
-                        let cur = if let Ok(s) = screen.read() {
-                            *s
-                        } else {
-                            ScreenState::Screensaver
-                        };
-                        let next = match cur {
-                            ScreenState::Screensaver => ScreenState::Menu,
-                            ScreenState::Menu => ScreenState::Screensaver,
-                        };
-                        if let Ok(mut s) = screen.write() {
-                            *s = next;
+                    let cur = if let Ok(s) = screen.read() {
+                        *s
+                    } else {
+                        ScreenState::Screensaver
+                    };
+                    let global_v = if let Ok(cfg) = config.read() { cfg.vibration_strength } else { 35 };
+
+                    if cur == ScreenState::Settings {
+                        // In Settings screen:
+                        if c == b'b' || c == b'B' || c == 27 || c == b'm' || c == b'M' {
+                            if let Ok(mut s) = screen.write() {
+                                *s = ScreenState::Menu;
+                            }
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse_scaled(18, 35, global_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
+                        } else if c == b'+' || c == b'=' {
+                            let new_v = if let Ok(mut cfg) = config.write() {
+                                cfg.vibration_strength = (cfg.vibration_strength + 5).min(100);
+                                cfg.save();
+                                cfg.vibration_strength
+                            } else { 35 };
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse(18, new_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
+                        } else if c == b'-' || c == b'_' {
+                            let new_v = if let Ok(mut cfg) = config.write() {
+                                cfg.vibration_strength = cfg.vibration_strength.saturating_sub(5);
+                                cfg.save();
+                                cfg.vibration_strength
+                            } else { 35 };
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse(18, new_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
+                        } else if c == b's' || c == b'S' {
+                            if let Ok(mut cfg) = config.write() {
+                                cfg.initial_screen = match cfg.initial_screen {
+                                    ScreenState::Menu => ScreenState::Screensaver,
+                                    _ => ScreenState::Menu,
+                                };
+                                cfg.save();
+                            }
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse_scaled(14, 30, global_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
+                        } else if (b'1'..=b'6').contains(&c) {
+                            let idx = (c - b'1') as usize;
+                            if let Ok(mut cfg) = config.write() {
+                                cfg.tiles[idx] = cfg.tiles[idx].next();
+                                cfg.save();
+                            }
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse_scaled(12, 25, global_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
                         }
-                        if let Ok(mut v) = vib.lock() {
-                            v.pulse(18, 35);
+                    } else {
+                        // In Screensaver or Menu: 'm' or 'M' toggles between Menu and Screensaver
+                        if c == b'm' || c == b'M' {
+                            let next = match cur {
+                                ScreenState::Screensaver => ScreenState::Menu,
+                                _ => ScreenState::Screensaver,
+                            };
+                            if let Ok(mut s) = screen.write() {
+                                *s = next;
+                            }
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse_scaled(18, 35, global_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
                         }
-                        let (lock, cvar) = &**wakeup;
-                        if let Ok(mut flag) = lock.lock() {
-                            *flag = true;
-                            cvar.notify_one();
-                        }
-                        return StdinAction::Redraw;
                     }
                 }
             }
@@ -1159,11 +1513,33 @@ fn make_card_lines(
     lines
 }
 
+fn card_for_function(func: TileFunction) -> [String; 9] {
+    match func {
+        TileFunction::Screensaver => make_card_lines(
+            "заставка", "□", "", "ЭКРАН", "[Активно]",
+            "\x1b[1;36m", "\x1b[1;37m",
+        ),
+        TileFunction::Calendar => make_card_lines(
+            "календарь", "", "", "СКОРО", "",
+            "\x1b[1;34m", "\x1b[1;37m",
+        ),
+        TileFunction::Settings => make_card_lines(
+            "настройки", "⚙", "[ ⚙ ]", "СИСТЕМА", "",
+            "\x1b[1;33m", "\x1b[1;37m",
+        ),
+        TileFunction::Empty => make_card_lines(
+            "пусто", "", "", "-", "",
+            "\x1b[2;37m", "\x1b[2;37m",
+        ),
+    }
+}
+
 fn render_menu(
     cols: usize,
     _rows: usize,
     bat: &BatteryInfo,
     smoothed_current: f32,
+    cfg: &AppConfig,
 ) -> String {
     let now = Local::now();
     let time_short = now.format("%H:%M").to_string();
@@ -1200,23 +1576,13 @@ fn render_menu(
     // Line 3
     let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
 
-    // 2. 6 Cards Grid (2 columns x 3 rows)
-    let c0 = make_card_lines(
-        "заставка", "□", "", "ЭКРАН", "[Активно]",
-        "\x1b[1;36m", "\x1b[1;37m",
-    );
-    let c1 = make_card_lines(
-        "календарь", "", "", "СКОРО", "",
-        "\x1b[1;34m", "\x1b[1;37m",
-    );
-    let c_settings = make_card_lines(
-        "настройки", "⚙", "[ ⚙ ]", "СИСТЕМА", "",
-        "\x1b[1;33m", "\x1b[1;37m",
-    );
-    let c_empty = make_card_lines(
-        "пусто", "", "", "-", "",
-        "\x1b[2;37m", "\x1b[2;37m",
-    );
+    // 2. 6 Cards Grid (2 columns x 3 rows) driven by user configuration
+    let c0 = card_for_function(cfg.tiles[0]);
+    let c1 = card_for_function(cfg.tiles[1]);
+    let c2 = card_for_function(cfg.tiles[2]);
+    let c3 = card_for_function(cfg.tiles[3]);
+    let c4 = card_for_function(cfg.tiles[4]);
+    let c5 = card_for_function(cfg.tiles[5]);
 
     let _ = writeln!(buf, "\x1b[K\r"); // Blank line 4
 
@@ -1226,15 +1592,15 @@ fn render_menu(
     }
     let _ = writeln!(buf, "\x1b[K\r"); // Gap line 14
 
-    // Row 2 of cards (lines 15..23): Settings (left) + Empty (right)
+    // Row 2 of cards (lines 15..23)
     for i in 0..9 {
-        let _ = writeln!(buf, " {}   {}\x1b[K\r", c_settings[i], c_empty[i]);
+        let _ = writeln!(buf, " {}   {}\x1b[K\r", c2[i], c3[i]);
     }
     let _ = writeln!(buf, "\x1b[K\r"); // Gap line 24
 
     // Row 3 of cards (lines 25..33)
     for i in 0..9 {
-        let _ = writeln!(buf, " {}   {}\x1b[K\r", c_empty[i], c_empty[i]);
+        let _ = writeln!(buf, " {}   {}\x1b[K\r", c4[i], c5[i]);
     }
     let _ = writeln!(buf, "\x1b[K\r"); // Blank line 34
 
@@ -1247,11 +1613,185 @@ fn render_menu(
     let centered_bar = center_text(&format!("{}[{}]\x1b[0m", bat_color, bar), bar_display.chars().count(), cols);
     let _ = writeln!(buf, "{}\x1b[K\r", centered_bar); // Line 36
 
-    let hint = "[ Тап «Заставка» или сенсорная кнопка «Назад» ]";
+    let hint = "[ Сенсорная кнопка Меню | Тап по плитке ]";
     let centered_hint = center_text(hint, hint.chars().count(), cols);
     let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_hint); // Line 37
 
     let _ = write!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h); // Line 38 (NO NEWLINE on last row!)
+
+    buf
+}
+
+// =========================================================================
+// SETTINGS VIEW (Interactive configuration: Haptics, Startup, Tile Mapping)
+// =========================================================================
+fn render_settings(
+    cols: usize,
+    _rows: usize,
+    bat: &BatteryInfo,
+    smoothed_current: f32,
+    cfg: &AppConfig,
+) -> String {
+    let now = Local::now();
+    let time_short = now.format("%H:%M").to_string();
+    let compact_time_left = estimate_compact_time_string(bat, smoothed_current);
+
+    let is_charging = bat.is_charging;
+    let (bat_color, icon) = if is_charging {
+        ("\x1b[1;32m", "⚡")
+    } else if bat.capacity <= 15 {
+        ("\x1b[1;31m", "🪫")
+    } else if bat.capacity <= 30 {
+        ("\x1b[1;33m", "🔋")
+    } else {
+        ("\x1b[1;32m", "🔋")
+    };
+
+    let mut buf = String::with_capacity(4096);
+    buf.push_str("\x1b[H"); // Cursor home
+
+    let border_h = "═".repeat(cols);
+    let border_thin = "─".repeat(cols);
+
+    // Line 1: Header top border
+    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
+
+    // Line 2: Status bar (Time + Battery)
+    let left_header = format!(" \x1b[1;37m{}\x1b[0m  \x1b[1;33m{}\x1b[0m", time_short, compact_time_left);
+    let right_header = format!("{}{}% {}\x1b[0m ", bat_color, bat.capacity, icon);
+    let left_vis = strip_ansi_len(&left_header);
+    let right_vis = strip_ansi_len(&right_header) + 2;
+    let spaces = cols.saturating_sub(left_vis + right_vis);
+    let _ = writeln!(buf, "{}{}{}\x1b[K\r", left_header, " ".repeat(spaces), right_header);
+
+    // Line 3: Separator
+    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
+
+    // Line 4: Title
+    let title = "⚙  НАСТРОЙКИ СИСТЕМЫ";
+    let title_centered = center_text(&format!("\x1b[1;33m{}\x1b[0m", title), title.chars().count(), cols);
+    let _ = writeln!(buf, "{}\x1b[K\r", title_centered);
+
+    // Line 5: Separator
+    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
+
+    // Line 6: Section 1 Header
+    let _ = writeln!(buf, " \x1b[1;36m▶ 1. СИЛА ВИБРАЦИИ:\x1b[0m\x1b[K\r");
+
+    // Line 7: Vibration control bar: [-] [██████░░░░ 35%] [+]
+    let vib_pct = cfg.vibration_strength;
+    let vib_bar_w = 12;
+    let filled_w = ((vib_pct as usize * vib_bar_w) + 50) / 100;
+    let mut vbar = String::with_capacity(vib_bar_w * 4);
+    for i in 0..vib_bar_w {
+        if i < filled_w {
+            vbar.push('█');
+        } else {
+            vbar.push('░');
+        }
+    }
+    let vib_status = if vib_pct == 0 {
+        "ВЫКЛ".to_string()
+    } else {
+        format!("{:>3}%", vib_pct)
+    };
+    let _ = writeln!(
+        buf,
+        "   \x1b[1;37m[\x1b[1;31m − \x1b[1;37m]\x1b[0m  \x1b[1;33m[{} {}]\x1b[0m  \x1b[1;37m[\x1b[1;32m + \x1b[1;37m]\x1b[0m\x1b[K\r",
+        vbar, vib_status
+    );
+
+    // Line 8: Hint for vibration
+    let _ = writeln!(buf, "   \x1b[2;37m(Тап [−]/[+] меняет силу; центр — тест)\x1b[0m\x1b[K\r");
+
+    // Line 9: Gap
+    let _ = writeln!(buf, "\x1b[K\r");
+
+    // Line 10: Section 2 Header
+    let _ = writeln!(buf, " \x1b[1;36m▶ 2. НАЧАЛЬНЫЙ ЭКРАН (СТАРТ):\x1b[0m\x1b[K\r");
+
+    // Line 11: Radio buttons
+    let scr_btn = format!("[ {} ]", if cfg.initial_screen != ScreenState::Menu { "\x1b[1;32m● Заставка\x1b[0m" } else { "○ Заставка" });
+    let menu_btn = format!("[ {} ]", if cfg.initial_screen == ScreenState::Menu { "\x1b[1;32m● Меню\x1b[0m" } else { "○ Меню" });
+    let _ = writeln!(buf, "   {}   {}\x1b[K\r", scr_btn, menu_btn);
+
+    // Line 12: Separator
+    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
+
+    // Line 13: Section 3 Header
+    let _ = writeln!(buf, " \x1b[1;36m▶ 3. НАЗНАЧЕНИЕ ПЛИТОК МЕНЮ (2×3):\x1b[0m\x1b[K\r");
+
+    // Line 14: Hint
+    let _ = writeln!(buf, "   \x1b[2;37m(Тап по кнопке циклически меняет функцию)\x1b[0m\x1b[K\r");
+
+    // Tiles display helper: 18 chars wide box
+    let make_tile_btn = |num: usize, func: TileFunction| -> (String, String, String) {
+        let color = match func {
+            TileFunction::Screensaver => "\x1b[1;36m",
+            TileFunction::Calendar => "\x1b[1;34m",
+            TileFunction::Settings => "\x1b[1;33m",
+            TileFunction::Empty => "\x1b[2;37m",
+        };
+        let top = format!("{}┌──────────────────┐\x1b[0m", color);
+        let name = func.label();
+        let name_vis = name.chars().count();
+        let pad = 12usize.saturating_sub(name_vis);
+        let mid = format!("{}│\x1b[0m \x1b[1;37m{}. {}{}\x1b[0m{}│\x1b[0m", color, num, name, " ".repeat(pad), color);
+        let bot = format!("{}└──────────────────┘\x1b[0m", color);
+        (top, mid, bot)
+    };
+
+    let (t0_top, t0_mid, t0_bot) = make_tile_btn(1, cfg.tiles[0]);
+    let (t1_top, t1_mid, t1_bot) = make_tile_btn(2, cfg.tiles[1]);
+    let (t2_top, t2_mid, t2_bot) = make_tile_btn(3, cfg.tiles[2]);
+    let (t3_top, t3_mid, t3_bot) = make_tile_btn(4, cfg.tiles[3]);
+    let (t4_top, t4_mid, t4_bot) = make_tile_btn(5, cfg.tiles[4]);
+    let (t5_top, t5_mid, t5_bot) = make_tile_btn(6, cfg.tiles[5]);
+
+    // Lines 15..17: Row 1 of tiles
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_top, t1_top);
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_mid, t1_mid);
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_bot, t1_bot);
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 18
+
+    // Lines 19..21: Row 2 of tiles
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_top, t3_top);
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_mid, t3_mid);
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_bot, t3_bot);
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 22
+
+    // Lines 23..25: Row 3 of tiles
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_top, t5_top);
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_mid, t5_mid);
+    let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_bot, t5_bot);
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 26
+
+    // Line 27: Separator
+    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
+
+    // Lines 28..30: Back button
+    let back_top = " ┌─────────────────────────────────────────┐";
+    let back_mid = " │          \x1b[1;32m[ ← Сохранить и в Меню ]\x1b[0m       │";
+    let back_bot = " └─────────────────────────────────────────┘";
+    let _ = writeln!(buf, "{}\x1b[K\r", back_top);
+    let _ = writeln!(buf, "{}\x1b[K\r", back_mid);
+    let _ = writeln!(buf, "{}\x1b[K\r", back_bot);
+
+    // Lines 31..36: Padding lines
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 31
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 32
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 33
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 34
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 35
+    let _ = writeln!(buf, "\x1b[K\r"); // Line 36
+
+    // Line 37: Bottom hint
+    let hint = "[ Сенсорная кнопка «Назад» для возврата ]";
+    let centered_hint = center_text(hint, hint.chars().count(), cols);
+    let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_hint);
+
+    // Line 38: Bottom border (NO NEWLINE!)
+    let _ = write!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
 
     buf
 }
@@ -1262,16 +1802,24 @@ fn render_menu(
 fn main() {
     let _raw = RawTerminal::enter();
 
+    let config = Arc::new(RwLock::new(AppConfig::load()));
+    let initial_screen = if let Ok(cfg) = config.read() {
+        cfg.initial_screen
+    } else {
+        ScreenState::Screensaver
+    };
+
     let wakeup = Arc::new((Mutex::new(false), Condvar::new()));
     let vibrator = Arc::new(Mutex::new(Vibrator::new()));
     let backlight = Arc::new(Mutex::new(BacklightManager::new()));
-    let screen_state = Arc::new(RwLock::new(ScreenState::Screensaver));
+    let screen_state = Arc::new(RwLock::new(initial_screen));
 
     let has_input_permission = spawn_input_listener(
         Arc::clone(&backlight),
         Arc::clone(&vibrator),
         Arc::clone(&screen_state),
         Arc::clone(&wakeup),
+        Arc::clone(&config),
     );
 
     let bat_path = resolve_battery_path();
@@ -1281,6 +1829,7 @@ fn main() {
     let bat_shared_clone = Arc::clone(&battery_shared);
     let wakeup_clone = Arc::clone(&wakeup);
     let vibrator_clone = Arc::clone(&vibrator);
+    let config_clone = Arc::clone(&config);
 
     // Fast charger connection monitoring loop:
     thread::spawn(move || {
@@ -1301,11 +1850,12 @@ fn main() {
             let is_charging = check_is_charging(&bat_path);
 
             if is_charging != prev_charging {
+                let global_v = if let Ok(c) = config_clone.read() { c.vibration_strength } else { 35 };
                 if let Ok(mut v) = vibrator_clone.lock() {
                     if is_charging {
-                        v.pulse(50, 45); // 50ms pulse on connect at 45%
+                        v.pulse_scaled(50, 45, global_v); // 50ms pulse on connect
                     } else {
-                        v.pulse(30, 35); // 30ms pulse on disconnect at 35%
+                        v.pulse_scaled(30, 35, global_v); // 30ms pulse on disconnect
                     }
                 }
                 prev_charging = is_charging;
@@ -1335,10 +1885,10 @@ fn main() {
     });
 
     let mut smoother = CurrentSmoother::new();
-    let mut prev_scr = ScreenState::Screensaver;
+    let mut prev_scr = initial_screen;
 
     loop {
-        match check_stdin_keys(&screen_state, &vibrator, &wakeup) {
+        match check_stdin_keys(&screen_state, &vibrator, &wakeup, &config) {
             StdinAction::Exit => break,
             StdinAction::Redraw => {}
             StdinAction::Continue => {}
@@ -1387,12 +1937,34 @@ fn main() {
                 has_input_permission,
                 can_write_bl,
             ),
-            ScreenState::Menu => render_menu(
-                cols,
-                rows,
-                &bat,
-                smoothed_current,
-            ),
+            ScreenState::Menu => {
+                let cfg = if let Ok(c) = config.read() {
+                    c.clone()
+                } else {
+                    AppConfig::default()
+                };
+                render_menu(
+                    cols,
+                    rows,
+                    &bat,
+                    smoothed_current,
+                    &cfg,
+                )
+            }
+            ScreenState::Settings => {
+                let cfg = if let Ok(c) = config.read() {
+                    c.clone()
+                } else {
+                    AppConfig::default()
+                };
+                render_settings(
+                    cols,
+                    rows,
+                    &bat,
+                    smoothed_current,
+                    &cfg,
+                )
+            }
         };
 
         // Atomic flush of entire screen buffer
