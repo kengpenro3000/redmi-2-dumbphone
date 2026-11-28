@@ -503,6 +503,40 @@ impl BacklightManager {
 }
 
 // =========================================================================
+// CPU FREQUENCY & CORE OPTIMIZATION (Snapdragon 410 / MSM8916)
+// =========================================================================
+fn apply_cpu_optimizations() {
+    // 1. Configure kernel bootloader parameter maxcpus=2 in /boot/extlinux/extlinux.conf
+    // to keep only 2 cores running (cpu0, cpu1) and leave cpu2 and cpu3 completely dormant.
+    if let Ok(content) = fs::read_to_string("/boot/extlinux/extlinux.conf") {
+        if !content.contains("maxcpus=2") {
+            let updated = content.replace("append ", "append maxcpus=2 ");
+            if updated != content {
+                let _ = fs::write("/boot/extlinux/extlinux.conf", updated);
+            }
+        }
+    }
+
+    // 2. Offline cpu2 and cpu3 if hotplug sysfs is available:
+    let _ = fs::write("/sys/devices/system/cpu/cpu2/online", "0\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpu3/online", "0\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpu2/hotplug/target", "0\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpu3/hotplug/target", "0\n");
+
+    // 3. Set CPU affinity to CPU 0 and CPU 1:
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(0, &mut set);
+        libc::CPU_SET(1, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+
+    // 4. Ensure CPU governor is schedutil and full speed in active mode:
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
+}
+
+// =========================================================================
 // DISPLAY POWER & SLEEP MANAGER
 // =========================================================================
 struct DisplayPowerManager {
@@ -526,10 +560,12 @@ impl DisplayPowerManager {
             b.set_brightness(0);
         }
         let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
+        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "200000\n");
         self.is_sleeping = true;
     }
 
     fn wake(&mut self, bl: &mut Option<BacklightManager>) {
+        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
         let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
         let target = self.saved_brightness.max(25);
         if let Some(ref mut b) = bl {
@@ -1313,6 +1349,7 @@ impl RawTerminal {
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
+        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
         print!("\x1b[?25h\x1b[?1049l\x1b[0m\r\n");
         stdout().flush().ok();
         unsafe {
@@ -1360,6 +1397,7 @@ fn check_stdin_keys(
 
                     // If sleeping: any key in stdin wakes up!
                     if is_sleeping.load(Ordering::SeqCst) {
+                        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
                         let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
                         if let Ok(mut lock) = bl.lock() {
                             if let Some(ref mut b) = *lock {
@@ -1401,6 +1439,7 @@ fn check_stdin_keys(
 
                     // 'p' or 'P': toggle sleep mode
                     if c == b'p' || c == b'P' {
+                        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "200000\n");
                         let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
                         if let Ok(mut lock) = bl.lock() {
                             if let Some(ref mut b) = *lock {
@@ -2137,6 +2176,7 @@ fn render_settings(
 // =========================================================================
 fn main() {
     let _raw = RawTerminal::enter();
+    apply_cpu_optimizations();
 
     let config = Arc::new(RwLock::new(AppConfig::load()));
     let initial_screen = if let Ok(cfg) = config.read() {
