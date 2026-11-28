@@ -70,6 +70,7 @@ struct AppConfig {
     vibration_enabled: bool,
     vibration_strength: u8,
     initial_screen: ScreenState,
+    sleep_timeout_mins: u32,
     tiles: [TileFunction; 6],
 }
 
@@ -105,6 +106,7 @@ impl AppConfig {
             vibration_enabled: true,
             vibration_strength: 100,
             initial_screen: ScreenState::Screensaver,
+            sleep_timeout_mins: 5,
             tiles: [
                 TileFunction::Screensaver,
                 TileFunction::Calendar,
@@ -144,6 +146,14 @@ impl AppConfig {
                                 cfg.initial_screen = ScreenState::Screensaver;
                             }
                         }
+                        "sleep_timeout_mins" => {
+                            if let Ok(val) = v.parse::<u32>() {
+                                cfg.sleep_timeout_mins = match val {
+                                    1 | 5 | 10 | 30 => val,
+                                    _ => 0,
+                                };
+                            }
+                        }
                         "tile_0" => cfg.tiles[0] = TileFunction::from_str(v),
                         "tile_1" => cfg.tiles[1] = TileFunction::from_str(v),
                         "tile_2" => cfg.tiles[2] = TileFunction::from_str(v),
@@ -162,13 +172,14 @@ impl AppConfig {
     fn save(&self) {
         let path = get_config_path();
         let content = format!(
-            "vibration_enabled={}\nvibration_strength={}\ninitial_screen={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
+            "vibration_enabled={}\nvibration_strength={}\ninitial_screen={}\nsleep_timeout_mins={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
             self.vibration_enabled,
             self.effective_vibration(),
             match self.initial_screen {
                 ScreenState::Menu => "Menu",
                 _ => "Screensaver",
             },
+            self.sleep_timeout_mins,
             self.tiles[0].to_str(),
             self.tiles[1].to_str(),
             self.tiles[2].to_str(),
@@ -508,9 +519,6 @@ impl DisplayPowerManager {
     }
 
     fn sleep(&mut self, bl: &mut Option<BacklightManager>) {
-        if self.is_sleeping {
-            return;
-        }
         if let Some(ref mut b) = bl {
             if b.current > 0 {
                 self.saved_brightness = b.current;
@@ -522,9 +530,6 @@ impl DisplayPowerManager {
     }
 
     fn wake(&mut self, bl: &mut Option<BacklightManager>) {
-        if !self.is_sleeping {
-            return;
-        }
         let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
         let target = self.saved_brightness.max(25);
         if let Some(ref mut b) = bl {
@@ -544,6 +549,7 @@ fn spawn_input_listener(
     wakeup: Arc<(Mutex<bool>, Condvar)>,
     config: Arc<RwLock<AppConfig>>,
     is_sleeping: Arc<AtomicBool>,
+    last_activity: Arc<Mutex<std::time::Instant>>,
 ) -> bool {
     let mut fds = Vec::new();
     if let Ok(entries) = fs::read_dir("/dev/input") {
@@ -597,6 +603,28 @@ fn spawn_input_listener(
 
             let now = std::time::Instant::now();
 
+            // Inactivity auto-sleep check:
+            if !is_sleeping.load(Ordering::SeqCst) {
+                let timeout_mins = if let Ok(c) = config.read() {
+                    c.sleep_timeout_mins
+                } else {
+                    5
+                };
+                if timeout_mins > 0 {
+                    let last = if let Ok(l) = last_activity.lock() { *l } else { now };
+                    if now.duration_since(last).as_secs() >= timeout_mins as u64 * 60 {
+                        if let Ok(mut lock) = bl.lock() {
+                            display_power.sleep(&mut *lock);
+                        }
+                        is_sleeping.store(true, Ordering::SeqCst);
+                        let (lock, cvar) = &*wakeup;
+                        if let Ok(_flag) = lock.lock() {
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            }
+
             if ret == 0 {
                 // Safety watchdog: reset touch tracking state if no events for 200ms
                 if tracking_active && now.duration_since(last_touch_time).as_millis() >= 200 {
@@ -634,12 +662,19 @@ fn spawn_input_listener(
                                         if let Ok(mut v) = vib.lock() {
                                             v.pulse_scaled(26, 30, global_v);
                                         }
+                                        let (lock, cvar) = &*wakeup;
+                                        if let Ok(_flag) = lock.lock() {
+                                            cvar.notify_all();
+                                        }
                                     } else {
                                         // Wake up
                                         if let Ok(mut lock) = bl.lock() {
                                             display_power.wake(&mut *lock);
                                         }
                                         is_sleeping.store(false, Ordering::SeqCst);
+                                        if let Ok(mut l) = last_activity.lock() {
+                                            *l = std::time::Instant::now();
+                                        }
                                         if let Ok(mut v) = vib.lock() {
                                             v.pulse_scaled(30, 35, global_v);
                                         }
@@ -655,6 +690,10 @@ fn spawn_input_listener(
                                 // If sleeping: ignore all other touch and button inputs!
                                 if is_sleeping.load(Ordering::SeqCst) {
                                     continue;
+                                }
+
+                                if let Ok(mut l) = last_activity.lock() {
+                                    *l = now;
                                 }
 
                                 // 1. Absolute touch coordinates tracking
@@ -962,7 +1001,7 @@ fn spawn_input_listener(
                                                             }
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 270 && cur_y <= 420 {
+                                                    } else if cur_y > 270 && cur_y <= 380 {
                                                         // 2. Initial Screen: [ Заставка ] [ Меню ]
                                                         if let Ok(mut c) = config.write() {
                                                             if cur_x < 360 {
@@ -976,11 +1015,31 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 420 && cur_y <= 880 {
-                                                        // 3. Tile mapping (2x3 grid)
-                                                        let slot_idx = if cur_y <= 580 {
+                                                    } else if cur_y > 380 && cur_y <= 490 {
+                                                        // 3. Sleep Timeout: [ 1м ] [ 5м ] [ 10м ] [ 30м ] [ Никогда ]
+                                                        if let Ok(mut c) = config.write() {
+                                                            if cur_x < 144 {
+                                                                c.sleep_timeout_mins = 1;
+                                                            } else if cur_x < 288 {
+                                                                c.sleep_timeout_mins = 5;
+                                                            } else if cur_x < 432 {
+                                                                c.sleep_timeout_mins = 10;
+                                                            } else if cur_x < 576 {
+                                                                c.sleep_timeout_mins = 30;
+                                                            } else {
+                                                                c.sleep_timeout_mins = 0;
+                                                            }
+                                                            c.save();
+                                                        }
+                                                        if let Ok(mut v) = vib.lock() {
+                                                            v.pulse_scaled(26, 30, global_v);
+                                                        }
+                                                        changed = true;
+                                                    } else if cur_y > 490 && cur_y <= 920 {
+                                                        // 4. Tile mapping (2x3 grid)
+                                                        let slot_idx = if cur_y <= 630 {
                                                             if cur_x < 360 { 0 } else { 1 }
-                                                        } else if cur_y <= 730 {
+                                                        } else if cur_y <= 770 {
                                                             if cur_x < 360 { 2 } else { 3 }
                                                         } else {
                                                             if cur_x < 360 { 4 } else { 5 }
@@ -993,8 +1052,8 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 880 && cur_y <= 1280 {
-                                                        // 4. [ ← Сохранить и в Меню ] button
+                                                    } else if cur_y > 920 && cur_y <= 1280 {
+                                                        // 5. [ ← Сохранить и в Меню ] button
                                                         prev_screen = ScreenState::Settings;
                                                         if let Ok(mut s) = screen.write() {
                                                             *s = ScreenState::Menu;
@@ -1279,6 +1338,7 @@ fn check_stdin_keys(
     config: &Arc<RwLock<AppConfig>>,
     bl: &Arc<Mutex<Option<BacklightManager>>>,
     is_sleeping: &Arc<AtomicBool>,
+    last_activity: &Arc<Mutex<std::time::Instant>>,
 ) -> StdinAction {
     let mut buf = [0u8; 64];
     unsafe {
@@ -1290,6 +1350,9 @@ fn check_stdin_keys(
         if libc::poll(&mut pollfd, 1, 0) > 0 && (pollfd.revents & libc::POLLIN) != 0 {
             let n = io::stdin().read(&mut buf).unwrap_or(0);
             if n > 0 {
+                if let Ok(mut l) = last_activity.lock() {
+                    *l = std::time::Instant::now();
+                }
                 let mut i = 0;
                 while i < n {
                     let c = buf[i];
@@ -1304,6 +1367,9 @@ fn check_stdin_keys(
                             }
                         }
                         is_sleeping.store(false, Ordering::SeqCst);
+                        if let Ok(mut l) = last_activity.lock() {
+                            *l = std::time::Instant::now();
+                        }
                         let (lock, cvar) = &**wakeup;
                         if let Ok(mut flag) = lock.lock() {
                             *flag = true;
@@ -1424,6 +1490,26 @@ fn check_stdin_keys(
                                 cfg.initial_screen = match cfg.initial_screen {
                                     ScreenState::Menu => ScreenState::Screensaver,
                                     _ => ScreenState::Menu,
+                                };
+                                cfg.save();
+                            }
+                            if let Ok(mut v) = vib.lock() {
+                                v.pulse_scaled(26, 30, global_v);
+                            }
+                            let (lock, cvar) = &**wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_one();
+                            }
+                            return StdinAction::Redraw;
+                        } else if c == b't' || c == b'T' {
+                            if let Ok(mut cfg) = config.write() {
+                                cfg.sleep_timeout_mins = match cfg.sleep_timeout_mins {
+                                    1 => 5,
+                                    5 => 10,
+                                    10 => 30,
+                                    30 => 0,
+                                    _ => 1,
                                 };
                                 cfg.save();
                             }
@@ -1957,8 +2043,22 @@ fn render_settings(
     // Line 12: Separator
     let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
 
-    // Line 13: Section 3 Header
-    let _ = writeln!(buf, " \x1b[1;36m▶ 3. НАЗНАЧЕНИЕ ПЛИТОК МЕНЮ (2×3):\x1b[0m\x1b[K\r");
+    // Line 13: Section 3 Header (Sleep Timeout)
+    let _ = writeln!(buf, " \x1b[1;36m▶ 3. ТАЙМАУТ ЭКРАНА (СОН):\x1b[0m\x1b[K\r");
+
+    // Line 14: Radio buttons (1m, 5m, 10m, 30m, Never)
+    let b1 = if cfg.sleep_timeout_mins == 1 { "\x1b[1;32m[● 1м]\x1b[0m" } else { "\x1b[2;37m[○ 1м]\x1b[0m" };
+    let b5 = if cfg.sleep_timeout_mins == 5 { "\x1b[1;32m[● 5м]\x1b[0m" } else { "\x1b[2;37m[○ 5м]\x1b[0m" };
+    let b10 = if cfg.sleep_timeout_mins == 10 { "\x1b[1;32m[● 10м]\x1b[0m" } else { "\x1b[2;37m[○ 10м]\x1b[0m" };
+    let b30 = if cfg.sleep_timeout_mins == 30 { "\x1b[1;32m[● 30м]\x1b[0m" } else { "\x1b[2;37m[○ 30м]\x1b[0m" };
+    let b_never = if cfg.sleep_timeout_mins == 0 { "\x1b[1;32m[● Никогда]\x1b[0m" } else { "\x1b[2;37m[○ Никогда]\x1b[0m" };
+    let _ = writeln!(buf, "  {} {} {} {} {}\x1b[K\r", b1, b5, b10, b30, b_never);
+
+    // Line 15: Separator
+    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
+
+    // Line 16: Section 4 Header
+    let _ = writeln!(buf, " \x1b[1;36m▶ 4. НАЗНАЧЕНИЕ ПЛИТОК МЕНЮ (2×3):\x1b[0m\x1b[K\r");
 
     // Line 14: Hint
     let _ = writeln!(buf, "   \x1b[2;37m(Тап по кнопке циклически меняет функцию)\x1b[0m\x1b[K\r");
@@ -2016,13 +2116,10 @@ fn render_settings(
     let _ = writeln!(buf, "{}\x1b[K\r", back_mid);
     let _ = writeln!(buf, "{}\x1b[K\r", back_bot);
 
-    // Lines 31..36: Padding lines
+    // Lines 31..33: Padding lines
     let _ = writeln!(buf, "\x1b[K\r"); // Line 31
     let _ = writeln!(buf, "\x1b[K\r"); // Line 32
     let _ = writeln!(buf, "\x1b[K\r"); // Line 33
-    let _ = writeln!(buf, "\x1b[K\r"); // Line 34
-    let _ = writeln!(buf, "\x1b[K\r"); // Line 35
-    let _ = writeln!(buf, "\x1b[K\r"); // Line 36
 
     // Line 37: Bottom hint
     let hint = "[ Сенсорная кнопка «Назад» для возврата ]";
@@ -2053,6 +2150,7 @@ fn main() {
     let backlight = Arc::new(Mutex::new(BacklightManager::new()));
     let screen_state = Arc::new(RwLock::new(initial_screen));
     let is_sleeping = Arc::new(AtomicBool::new(false));
+    let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
 
     let has_input_permission = spawn_input_listener(
         Arc::clone(&backlight),
@@ -2061,6 +2159,7 @@ fn main() {
         Arc::clone(&wakeup),
         Arc::clone(&config),
         Arc::clone(&is_sleeping),
+        Arc::clone(&last_activity),
     );
 
     let bat_path = resolve_battery_path();
@@ -2152,7 +2251,7 @@ fn main() {
             continue;
         }
 
-        match check_stdin_keys(&screen_state, &vibrator, &wakeup, &config, &backlight, &is_sleeping) {
+        match check_stdin_keys(&screen_state, &vibrator, &wakeup, &config, &backlight, &is_sleeping, &last_activity) {
             StdinAction::Exit => break,
             StdinAction::Redraw => {}
             StdinAction::Continue => {}
