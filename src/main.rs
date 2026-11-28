@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-use chrono::Local;
+use chrono::{Local, Timelike};
 use std::fmt::Write as FmtWrite;
 
 // =========================================================================
@@ -1629,7 +1629,7 @@ fn render_screensaver(
     can_write_bl: bool,
 ) -> String {
     let now = Local::now();
-    let time_str = now.format("%H:%M:%S").to_string();
+    let time_str = now.format("%H:%M").to_string();
     let date_str = now.format("%A, %d %B %Y").to_string();
 
     let is_charging = bat.is_charging;
@@ -2172,26 +2172,27 @@ fn main() {
     let config_clone = Arc::clone(&config);
     let is_sleeping_charger = Arc::clone(&is_sleeping);
 
-    // Fast charger connection monitoring loop:
+    // Energy-optimized charger connection & battery monitoring loop:
     thread::spawn(move || {
-        let mut prev_charging = {
+        let mut prev_info = {
             if let Ok(lock) = bat_shared_clone.read() {
-                lock.is_charging
+                lock.clone()
             } else {
-                false
+                read_battery_info(&bat_path)
             }
         };
 
         let mut counter = 0u32;
 
         loop {
-            let sleep_dur = if is_sleeping_charger.load(Ordering::SeqCst) { 1000 } else { 150 };
+            let is_sleeping = is_sleeping_charger.load(Ordering::SeqCst);
+            let sleep_dur = if is_sleeping { 1000 } else { 500 };
             thread::sleep(Duration::from_millis(sleep_dur));
             counter += 1;
 
             let is_charging = check_is_charging(&bat_path);
 
-            if is_charging != prev_charging {
+            if is_charging != prev_info.is_charging {
                 let global_v = if let Ok(c) = config_clone.read() { c.vibration_strength } else { 35 };
                 if let Ok(mut v) = vibrator_clone.lock() {
                     if is_charging {
@@ -2200,9 +2201,10 @@ fn main() {
                         v.pulse_scaled(30, 35, global_v); // 30ms pulse on disconnect
                     }
                 }
-                prev_charging = is_charging;
+                prev_info.is_charging = is_charging;
 
                 let new_info = read_battery_info(&bat_path);
+                prev_info = new_info.clone();
                 if let Ok(mut lock) = bat_shared_clone.write() {
                     *lock = new_info;
                 }
@@ -2211,16 +2213,22 @@ fn main() {
                     *flag = true;
                     cvar.notify_one();
                 }
-            } else if counter >= 13 {
+            } else if counter >= 6 {
+                // Every ~3 seconds: poll battery status and level
                 counter = 0;
                 let new_info = read_battery_info(&bat_path);
+                let capacity_changed = new_info.capacity != prev_info.capacity;
+                prev_info = new_info.clone();
                 if let Ok(mut lock) = bat_shared_clone.write() {
                     *lock = new_info;
                 }
-                let (lock, cvar) = &*wakeup_clone;
-                if let Ok(mut flag) = lock.lock() {
-                    *flag = true;
-                    cvar.notify_one();
+                // Only wake main render thread if capacity or status changed
+                if capacity_changed {
+                    let (lock, cvar) = &*wakeup_clone;
+                    if let Ok(mut flag) = lock.lock() {
+                        *flag = true;
+                        cvar.notify_one();
+                    }
                 }
             }
         }
@@ -2334,9 +2342,21 @@ fn main() {
         print!("{}", frame_buffer);
         stdout().flush().ok();
 
-        // High-precision event-driven wait
-        let millis_now = Local::now().timestamp_subsec_millis();
-        let wait_ms = (1000 - millis_now as u64).clamp(50, 1000);
+        // Event-driven wait: on Screensaver, sleep until the start of the next minute (:00);
+        // on interactive screens (Menu, Settings), update every second (:00.000).
+        let now = Local::now();
+        let wait_ms = match current_scr {
+            ScreenState::Screensaver => {
+                let sec = now.second() as u64;
+                let subsec = now.timestamp_subsec_millis() as u64;
+                let ms_to_next_minute = (60 - sec) * 1000 - subsec;
+                ms_to_next_minute.clamp(50, 60000)
+            }
+            _ => {
+                let millis_now = now.timestamp_subsec_millis() as u64;
+                (1000 - millis_now).clamp(50, 1000)
+            }
+        };
 
         let (lock, cvar) = &*wakeup;
         if let Ok(mut flag) = lock.lock() {
