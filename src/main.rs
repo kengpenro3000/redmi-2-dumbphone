@@ -18,8 +18,51 @@ mod calendar;
 enum ScreenState {
     Screensaver,
     Menu,
-    Settings,
     Calendar,
+    Settings,
+}
+
+impl ScreenState {
+    const ALL: [ScreenState; 4] = [
+        ScreenState::Screensaver,
+        ScreenState::Menu,
+        ScreenState::Calendar,
+        ScreenState::Settings,
+    ];
+
+    fn label(&self) -> &'static str {
+        match self {
+            ScreenState::Screensaver => "Заставка",
+            ScreenState::Menu => "Меню",
+            ScreenState::Calendar => "Календарь",
+            ScreenState::Settings => "Настройки",
+        }
+    }
+
+    fn to_str(&self) -> &'static str {
+        match self {
+            ScreenState::Screensaver => "Screensaver",
+            ScreenState::Menu => "Menu",
+            ScreenState::Calendar => "Calendar",
+            ScreenState::Settings => "Settings",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "menu" | "меню" => ScreenState::Menu,
+            "calendar" | "календарь" => ScreenState::Calendar,
+            "settings" | "настройки" => ScreenState::Settings,
+            _ => ScreenState::Screensaver,
+        }
+    }
+
+    fn cycle(&self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|x| x == self).unwrap_or(0) as isize;
+        let len = Self::ALL.len() as isize;
+        let next = (idx + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -143,11 +186,7 @@ impl AppConfig {
                             }
                         }
                         "initial_screen" => {
-                            if v.eq_ignore_ascii_case("menu") {
-                                cfg.initial_screen = ScreenState::Menu;
-                            } else {
-                                cfg.initial_screen = ScreenState::Screensaver;
-                            }
+                            cfg.initial_screen = ScreenState::from_str(v);
                         }
                         "sleep_timeout_mins" => {
                             if let Ok(val) = v.parse::<u32>() {
@@ -178,10 +217,7 @@ impl AppConfig {
             "vibration_enabled={}\nvibration_strength={}\ninitial_screen={}\nsleep_timeout_mins={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
             self.vibration_enabled,
             self.effective_vibration(),
-            match self.initial_screen {
-                ScreenState::Menu => "Menu",
-                _ => "Screensaver",
-            },
+            self.initial_screen.to_str(),
             self.sleep_timeout_mins,
             self.tiles[0].to_str(),
             self.tiles[1].to_str(),
@@ -1214,13 +1250,10 @@ fn spawn_input_listener(
                                                         }
                                                         changed = true;
                                                     } else if cur_y > 325 && cur_y <= 490 {
-                                                        // 2. Initial Screen: [ Заставка ] [ Меню ]
+                                                        // 2. Initial Screen: [ ◀ ] [ ● <Screen> ] [ ▶ ]
                                                         if let Ok(mut c) = config.write() {
-                                                            if cur_x < 360 {
-                                                                c.initial_screen = ScreenState::Screensaver;
-                                                            } else {
-                                                                c.initial_screen = ScreenState::Menu;
-                                                            }
+                                                            let delta = if cur_x < 220 { -1 } else { 1 };
+                                                            c.initial_screen = c.initial_screen.cycle(delta);
                                                             c.save();
                                                         }
                                                         if let Ok(mut v) = vib.lock() {
@@ -2294,12 +2327,20 @@ fn render_settings(
     // Section 2 Header
     let _ = writeln!(buf, " \x1b[1;36m▶ 2. СТАРТОВЫЙ ЭКРАН:\x1b[0m\x1b[K\r");
 
-    // Boxed Initial Screen buttons
-    let (s_scr_t, s_scr_m, s_scr_b) = make_pair_box(cfg.initial_screen != ScreenState::Menu, "\x1b[1;32m", "Заставка");
-    let (s_men_t, s_men_m, s_men_b) = make_pair_box(cfg.initial_screen == ScreenState::Menu, "\x1b[1;32m", "Меню");
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", s_scr_t, s_men_t);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", s_scr_m, s_men_m);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", s_scr_b, s_men_b);
+    // Boxed Initial Screen selector: [ ◀ ]  [ ● <Label> ]  [ ▶ ] (works for any number of screens)
+    let scr_txt = format!("● {}", cfg.initial_screen.label());
+    let scr_vis = scr_txt.chars().count();
+    let scr_lpad = 23usize.saturating_sub(scr_vis) / 2;
+    let scr_rpad = 23usize.saturating_sub(scr_vis + scr_lpad);
+    let _ = writeln!(buf, " \x1b[1;33m┌─────┐\x1b[0m \x1b[1;32m┌───────────────────────┐\x1b[0m \x1b[1;33m┌─────┐\x1b[0m\x1b[K\r");
+    let _ = writeln!(
+        buf,
+        " \x1b[1;33m│  ◀  │\x1b[0m \x1b[1;32m│{}{}{}│\x1b[0m \x1b[1;33m│  ▶  │\x1b[0m\x1b[K\r",
+        " ".repeat(scr_lpad),
+        scr_txt,
+        " ".repeat(scr_rpad)
+    );
+    let _ = writeln!(buf, " \x1b[1;33m└─────┘\x1b[0m \x1b[1;32m└───────────────────────┘\x1b[0m \x1b[1;33m└─────┘\x1b[0m\x1b[K\r");
     let _ = writeln!(buf, "\x1b[K\r"); // Spacer
 
     // Section 3 Header (Sleep Timeout)
