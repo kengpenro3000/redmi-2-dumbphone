@@ -531,9 +531,9 @@ fn apply_cpu_optimizations() {
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
     }
 
-    // 4. Ensure CPU governor is schedutil and full speed in active mode:
+    // 4. Ensure CPU governor is schedutil and capped at 400 MHz in active TUI mode:
     let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
-    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "400000\n");
 
     // 5. Enable runtime PM autosuspend on I2C buses/devices so QUP clocks gate when idle:
     if let Ok(entries) = fs::read_dir("/sys/bus/i2c/devices") {
@@ -573,7 +573,7 @@ fn enter_sleep_power_state() {
 
 fn exit_sleep_power_state() {
     let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
-    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "400000\n");
     let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
 
     // Restore rfkill radios that were active prior to sleep
@@ -700,7 +700,13 @@ fn spawn_input_listener(
         );
 
         loop {
-            let poll_timeout_ms = if is_sleeping.load(Ordering::SeqCst) { -1 } else { 50 };
+            let poll_timeout_ms = if is_sleeping.load(Ordering::SeqCst) {
+                -1
+            } else if tracking_active {
+                50
+            } else {
+                5000
+            };
             let ret = unsafe {
                 libc::poll(
                     poll_fds_copy.as_mut_ptr(),
@@ -1480,6 +1486,7 @@ impl RawTerminal {
 impl Drop for RawTerminal {
     fn drop(&mut self) {
         exit_sleep_power_state();
+        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
         print!("\x1b[?25h\x1b[?1049l\x1b[0m\r\n");
         stdout().flush().ok();
         unsafe {
@@ -2354,7 +2361,7 @@ fn main() {
 
         loop {
             let is_sleeping = is_sleeping_charger.load(Ordering::SeqCst);
-            let sleep_dur = if is_sleeping { 10000 } else { 500 };
+            let sleep_dur = if is_sleeping { 10000 } else { 2000 };
             thread::sleep(Duration::from_millis(sleep_dur));
             counter += 1;
 
@@ -2383,8 +2390,8 @@ fn main() {
                         cvar.notify_one();
                     }
                 }
-            } else if !is_sleeping && counter >= 6 {
-                // Every ~3 seconds while awake: poll battery status and level
+            } else if !is_sleeping && counter >= 5 {
+                // Every ~10 seconds while awake: poll battery status and level
                 counter = 0;
                 let new_info = read_battery_info(&bat_path);
                 let capacity_changed = new_info.capacity != prev_info.capacity;
