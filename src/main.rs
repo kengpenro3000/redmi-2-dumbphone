@@ -9,6 +9,8 @@ use std::time::Duration;
 use chrono::{Local, Timelike};
 use std::fmt::Write as FmtWrite;
 
+mod calendar;
+
 // =========================================================================
 // SCREEN STATE & CONFIG MANAGEMENT
 // =========================================================================
@@ -17,6 +19,7 @@ enum ScreenState {
     Screensaver,
     Menu,
     Settings,
+    Calendar,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -683,6 +686,7 @@ fn spawn_input_listener(
     config: Arc<RwLock<AppConfig>>,
     is_sleeping: Arc<AtomicBool>,
     last_activity: Arc<Mutex<std::time::Instant>>,
+    calendar: Arc<Mutex<calendar::CalendarState>>,
 ) -> bool {
     let (initial_fds, initial_poll_fds) = open_input_devices();
 
@@ -968,7 +972,7 @@ fn spawn_input_listener(
                                             match cur_scr {
                                                 ScreenState::Screensaver => ScreenState::Menu,
                                                 ScreenState::Menu => ScreenState::Screensaver,
-                                                ScreenState::Settings => ScreenState::Menu,
+                                                ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
                                             }
                                         };
                                         prev_screen = cur_scr;
@@ -1001,7 +1005,7 @@ fn spawn_input_listener(
                                     else if ev.code == 158 {
                                         let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
                                         let next_scr = match cur_scr {
-                                            ScreenState::Settings => ScreenState::Menu,
+                                            ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
                                             ScreenState::Menu => ScreenState::Screensaver,
                                             ScreenState::Screensaver => ScreenState::Screensaver,
                                         };
@@ -1059,7 +1063,7 @@ fn spawn_input_listener(
                                                         match cur_scr {
                                                             ScreenState::Screensaver => ScreenState::Menu,
                                                             ScreenState::Menu => ScreenState::Screensaver,
-                                                            ScreenState::Settings => ScreenState::Menu,
+                                                            ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
                                                         }
                                                     };
                                                     prev_screen = cur_scr;
@@ -1086,7 +1090,7 @@ fn spawn_input_listener(
                                                 } else {
                                                     // Capacitive [BACK] button (Right, center X = 560)
                                                     let next_scr = match cur_scr {
-                                                        ScreenState::Settings => ScreenState::Menu,
+                                                        ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
                                                         ScreenState::Menu => ScreenState::Screensaver,
                                                         ScreenState::Screensaver => ScreenState::Screensaver,
                                                     };
@@ -1144,7 +1148,14 @@ fn spawn_input_listener(
                                                             }
                                                             changed = true;
                                                         }
-                                                        TileFunction::Calendar | TileFunction::Empty => {}
+                                                        TileFunction::Calendar => {
+                                                            prev_screen = ScreenState::Menu;
+                                                            if let Ok(mut s) = screen.write() {
+                                                                *s = ScreenState::Calendar;
+                                                            }
+                                                            changed = true;
+                                                        }
+                                                        TileFunction::Empty => {}
                                                     }
                                                     if let Ok(mut v) = vib.lock() {
                                                         v.pulse_scaled(26, 30, global_v);
@@ -1234,6 +1245,31 @@ fn spawn_input_listener(
                                                         }
                                                         changed = true;
                                                     }
+                                                } else if cur_scr == ScreenState::Calendar {
+                                                    let outcome = if let Ok(mut cal) = calendar.lock() {
+                                                        calendar::handle_calendar_touch(cur_x, cur_y, &mut cal)
+                                                    } else {
+                                                        calendar::CalendarTouchOutcome::Stay
+                                                    };
+                                                    match outcome {
+                                                        calendar::CalendarTouchOutcome::Changed => {
+                                                            if let Ok(mut v) = vib.lock() {
+                                                                v.pulse_scaled(26, 30, global_v);
+                                                            }
+                                                            changed = true;
+                                                        }
+                                                        calendar::CalendarTouchOutcome::BackToMenu => {
+                                                            prev_screen = ScreenState::Calendar;
+                                                            if let Ok(mut s) = screen.write() {
+                                                                *s = ScreenState::Menu;
+                                                            }
+                                                            if let Ok(mut v) = vib.lock() {
+                                                                v.pulse_scaled(30, 35, global_v);
+                                                            }
+                                                            changed = true;
+                                                        }
+                                                        calendar::CalendarTouchOutcome::Stay => {}
+                                                    }
                                                 }
                                             }
                                         }
@@ -1268,14 +1304,14 @@ fn spawn_input_listener(
 // BATTERY TELEMETRY & SMOOTHING
 // =========================================================================
 #[derive(Clone)]
-struct BatteryInfo {
-    capacity: u8,
-    status: String,
-    temp_c: Option<f32>,
-    voltage_v: Option<f32>,
-    current_now_ua: Option<f32>,
-    charge_full_design_uah: f32,
-    is_charging: bool,
+pub(crate) struct BatteryInfo {
+    pub(crate) capacity: u8,
+    pub(crate) status: String,
+    pub(crate) temp_c: Option<f32>,
+    pub(crate) voltage_v: Option<f32>,
+    pub(crate) current_now_ua: Option<f32>,
+    pub(crate) charge_full_design_uah: f32,
+    pub(crate) is_charging: bool,
 }
 
 fn resolve_battery_path() -> PathBuf {
@@ -1410,7 +1446,7 @@ fn estimate_time_string(bat: &BatteryInfo, smoothed_current_ua: f32) -> String {
     }
 }
 
-fn estimate_compact_time_string(bat: &BatteryInfo, smoothed_current_ua: f32) -> String {
+pub(crate) fn estimate_compact_time_string(bat: &BatteryInfo, smoothed_current_ua: f32) -> String {
     let s = bat.status.trim().to_lowercase();
     if !bat.is_charging {
         let current_ua = if smoothed_current_ua > 10_000.0 {
@@ -1777,12 +1813,12 @@ fn get_term_size() -> (usize, usize) {
     }
 }
 
-fn center_text(text: &str, visual_len: usize, width: usize) -> String {
+pub(crate) fn center_text(text: &str, visual_len: usize, width: usize) -> String {
     let pad = width.saturating_sub(visual_len) / 2;
     format!("{}{}", " ".repeat(pad), text)
 }
 
-fn strip_ansi_len(s: &str) -> usize {
+pub(crate) fn strip_ansi_len(s: &str) -> usize {
     let mut len = 0;
     let mut in_escape = false;
     for ch in s.chars() {
@@ -2349,6 +2385,7 @@ fn main() {
     let screen_state = Arc::new(RwLock::new(initial_screen));
     let is_sleeping = Arc::new(AtomicBool::new(false));
     let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
+    let calendar = Arc::new(Mutex::new(calendar::CalendarState::load()));
 
     let has_input_permission = spawn_input_listener(
         Arc::clone(&backlight),
@@ -2358,6 +2395,7 @@ fn main() {
         Arc::clone(&config),
         Arc::clone(&is_sleeping),
         Arc::clone(&last_activity),
+        Arc::clone(&calendar),
     );
 
     let bat_path = resolve_battery_path();
@@ -2536,6 +2574,13 @@ fn main() {
                     smoothed_current,
                     &cfg,
                 )
+            }
+            ScreenState::Calendar => {
+                if let Ok(cal) = calendar.lock() {
+                    calendar::render_calendar(cols, rows, &bat, smoothed_current, &cal)
+                } else {
+                    String::new()
+                }
             }
         };
 
