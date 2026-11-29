@@ -775,9 +775,6 @@ fn spawn_input_listener(
                     let is_double_tap = now_tap.duration_since(*last_menu_tap) <= Duration::from_millis(450);
                     let next_scr = if is_double_tap {
                         *last_menu_tap = now_tap - Duration::from_secs(10);
-                        ScreenState::Menu
-                    } else {
-                        *last_menu_tap = now_tap;
                         if *prev_screen != cur_scr {
                             *prev_screen
                         } else {
@@ -787,6 +784,9 @@ fn spawn_input_listener(
                                 ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
                             }
                         }
+                    } else {
+                        *last_menu_tap = now_tap;
+                        ScreenState::Menu
                     };
                     if next_scr != cur_scr {
                         if nav_history.last().copied() != Some(cur_scr) {
