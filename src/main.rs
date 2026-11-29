@@ -705,6 +705,96 @@ fn spawn_input_listener(
         let mut last_touch_time = std::time::Instant::now();
         let mut last_kernel_wake = std::time::Instant::now() - Duration::from_secs(10);
         let mut prev_screen = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
+        let mut nav_history: Vec<ScreenState> = Vec::new();
+
+        enum NavButton {
+            Recents,
+            Home,
+            Back,
+        }
+
+        let perform_nav = |btn: NavButton,
+                           screen: &Arc<RwLock<ScreenState>>,
+                           config: &Arc<RwLock<AppConfig>>,
+                           vib: &Arc<Mutex<Vibrator>>,
+                           calendar: &Arc<Mutex<calendar::CalendarState>>,
+                           prev_screen: &mut ScreenState,
+                           nav_history: &mut Vec<ScreenState>|
+         -> bool {
+            let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
+            let default_scr = if let Ok(c) = config.read() { c.initial_screen } else { ScreenState::Screensaver };
+            let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+
+            if let Ok(mut v) = vib.lock() {
+                v.pulse_scaled(30, 35, global_v);
+            }
+
+            match btn {
+                NavButton::Back => {
+                    // Android-style Back: close Calendar sub-view first before popping screen history
+                    if cur_scr == ScreenState::Calendar {
+                        if let Ok(mut cal) = calendar.lock() {
+                            if cal.mode == calendar::CalendarMode::AddEvent {
+                                cal.mode = calendar::CalendarMode::MonthAndDay;
+                                return true;
+                            }
+                        }
+                    }
+                    let next_scr = nav_history.pop().unwrap_or(match cur_scr {
+                        ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
+                        ScreenState::Menu => ScreenState::Screensaver,
+                        ScreenState::Screensaver => ScreenState::Screensaver,
+                    });
+                    if next_scr != cur_scr {
+                        *prev_screen = cur_scr;
+                        if let Ok(mut s) = screen.write() {
+                            *s = next_scr;
+                        }
+                        return true;
+                    }
+                    false
+                }
+                NavButton::Home => {
+                    if let Ok(mut cal) = calendar.lock() {
+                        cal.mode = calendar::CalendarMode::MonthAndDay;
+                    }
+                    if cur_scr != default_scr {
+                        *prev_screen = cur_scr;
+                        nav_history.clear();
+                        if let Ok(mut s) = screen.write() {
+                            *s = default_scr;
+                        }
+                        return true;
+                    }
+                    false
+                }
+                NavButton::Recents => {
+                    let next_scr = if *prev_screen != cur_scr {
+                        *prev_screen
+                    } else {
+                        match cur_scr {
+                            ScreenState::Screensaver => ScreenState::Menu,
+                            ScreenState::Menu => ScreenState::Screensaver,
+                            ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
+                        }
+                    };
+                    if next_scr != cur_scr {
+                        if nav_history.last().copied() != Some(cur_scr) {
+                            nav_history.push(cur_scr);
+                            if nav_history.len() > 16 {
+                                nav_history.remove(0);
+                            }
+                        }
+                        *prev_screen = cur_scr;
+                        if let Ok(mut s) = screen.write() {
+                            *s = next_scr;
+                        }
+                        return true;
+                    }
+                    false
+                }
+            }
+        };
 
         let mut display_power = DisplayPowerManager::new(
             if let Ok(lock) = bl.lock() {
@@ -963,62 +1053,22 @@ fn spawn_input_listener(
                                             }
                                         }
                                     }
-                                    // Discrete KEY_MENU (139) / KEY_APPSELECT (580) -> switch to previous opened page (Android style)
+                                    // Discrete KEY_MENU (139) / KEY_APPSELECT (580) -> Android Recents switch
                                     else if ev.code == 139 || ev.code == 580 || ev.code == 217 {
-                                        let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
-                                        let next_scr = if prev_screen != cur_scr {
-                                            prev_screen
-                                        } else {
-                                            match cur_scr {
-                                                ScreenState::Screensaver => ScreenState::Menu,
-                                                ScreenState::Menu => ScreenState::Screensaver,
-                                                ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
-                                            }
-                                        };
-                                        prev_screen = cur_scr;
-                                        if let Ok(mut s) = screen.write() {
-                                            *s = next_scr;
+                                        if perform_nav(NavButton::Recents, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
+                                            changed = true;
                                         }
-                                        let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
-                                        if let Ok(mut v) = vib.lock() {
-                                            v.pulse_scaled(30, 35, global_v);
-                                        }
-                                        changed = true;
                                     }
-                                    // Discrete KEY_HOMEPAGE (172) -> open default startup screen
+                                    // Discrete KEY_HOMEPAGE (172) -> Android Home
                                     else if ev.code == 172 {
-                                        let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
-                                        let default_scr = if let Ok(c) = config.read() { c.initial_screen } else { ScreenState::Screensaver };
-                                        if cur_scr != default_scr {
-                                            prev_screen = cur_scr;
-                                            if let Ok(mut s) = screen.write() {
-                                                *s = default_scr;
-                                            }
+                                        if perform_nav(NavButton::Home, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
                                             changed = true;
-                                        }
-                                        let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
-                                        if let Ok(mut v) = vib.lock() {
-                                            v.pulse_scaled(30, 35, global_v);
                                         }
                                     }
-                                    // Discrete KEY_BACK (158)
+                                    // Discrete KEY_BACK (158) -> Android Back
                                     else if ev.code == 158 {
-                                        let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
-                                        let next_scr = match cur_scr {
-                                            ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
-                                            ScreenState::Menu => ScreenState::Screensaver,
-                                            ScreenState::Screensaver => ScreenState::Screensaver,
-                                        };
-                                        if cur_scr != next_scr {
-                                            prev_screen = cur_scr;
-                                            if let Ok(mut s) = screen.write() {
-                                                *s = next_scr;
-                                            }
+                                        if perform_nav(NavButton::Back, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
                                             changed = true;
-                                        }
-                                        let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
-                                        if let Ok(mut v) = vib.lock() {
-                                            v.pulse_scaled(30, 35, global_v);
                                         }
                                     }
 
@@ -1055,61 +1105,22 @@ fn spawn_input_listener(
 
                                             // Redmi 2 Bottom Capacitive Buttons area (Y >= 1300, hardware sends Y = 1344)
                                             if cur_y >= 1300 {
-                                                if cur_x < 260 {
-                                                    // Capacitive [MENU] button (Left, center X = 160) -> switch to previous opened page (Android style)
-                                                    let next_scr = if prev_screen != cur_scr {
-                                                        prev_screen
-                                                    } else {
-                                                        match cur_scr {
-                                                            ScreenState::Screensaver => ScreenState::Menu,
-                                                            ScreenState::Menu => ScreenState::Screensaver,
-                                                            ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
-                                                        }
-                                                    };
-                                                    prev_screen = cur_scr;
-                                                    if let Ok(mut s) = screen.write() {
-                                                        *s = next_scr;
-                                                    }
-                                                    if let Ok(mut v) = vib.lock() {
-                                                        v.pulse_scaled(30, 35, global_v);
-                                                    }
-                                                    changed = true;
+                                                let btn = if cur_x < 260 {
+                                                    NavButton::Recents
                                                 } else if cur_x <= 460 {
-                                                    // Capacitive [HOME] button (Center, center X = 360) -> navigate to default startup screen
-                                                    let default_scr = if let Ok(c) = config.read() { c.initial_screen } else { ScreenState::Screensaver };
-                                                    if cur_scr != default_scr {
-                                                        prev_screen = cur_scr;
-                                                        if let Ok(mut s) = screen.write() {
-                                                            *s = default_scr;
-                                                        }
-                                                        changed = true;
-                                                    }
-                                                    if let Ok(mut v) = vib.lock() {
-                                                        v.pulse_scaled(30, 35, global_v);
-                                                    }
+                                                    NavButton::Home
                                                 } else {
-                                                    // Capacitive [BACK] button (Right, center X = 560)
-                                                    let next_scr = match cur_scr {
-                                                        ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
-                                                        ScreenState::Menu => ScreenState::Screensaver,
-                                                        ScreenState::Screensaver => ScreenState::Screensaver,
-                                                    };
-                                                    if cur_scr != next_scr {
-                                                        prev_screen = cur_scr;
-                                                        if let Ok(mut s) = screen.write() {
-                                                            *s = next_scr;
-                                                        }
-                                                        changed = true;
-                                                    }
-                                                    if let Ok(mut v) = vib.lock() {
-                                                        v.pulse_scaled(30, 35, global_v);
-                                                    }
+                                                    NavButton::Back
+                                                };
+                                                if perform_nav(btn, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
+                                                    changed = true;
                                                 }
                                             }
                                             // Active Screen area (0 <= Y <= 1280)
                                             else if cur_y <= 1280 {
                                                 if cur_scr == ScreenState::Screensaver {
                                                     // Tapping anywhere on screensaver opens Menu with tactile feedback
+                                                    nav_history.push(ScreenState::Screensaver);
                                                     prev_screen = ScreenState::Screensaver;
                                                     if let Ok(mut s) = screen.write() {
                                                         *s = ScreenState::Menu;
@@ -1135,6 +1146,7 @@ fn spawn_input_listener(
 
                                                     match tile_func {
                                                         TileFunction::Screensaver => {
+                                                            nav_history.push(ScreenState::Menu);
                                                             prev_screen = ScreenState::Menu;
                                                             if let Ok(mut s) = screen.write() {
                                                                 *s = ScreenState::Screensaver;
@@ -1142,6 +1154,7 @@ fn spawn_input_listener(
                                                             changed = true;
                                                         }
                                                         TileFunction::Settings => {
+                                                            nav_history.push(ScreenState::Menu);
                                                             prev_screen = ScreenState::Menu;
                                                             if let Ok(mut s) = screen.write() {
                                                                 *s = ScreenState::Settings;
@@ -1149,6 +1162,7 @@ fn spawn_input_listener(
                                                             changed = true;
                                                         }
                                                         TileFunction::Calendar => {
+                                                            nav_history.push(ScreenState::Menu);
                                                             prev_screen = ScreenState::Menu;
                                                             if let Ok(mut s) = screen.write() {
                                                                 *s = ScreenState::Calendar;
