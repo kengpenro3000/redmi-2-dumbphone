@@ -704,6 +704,7 @@ fn spawn_input_listener(
         let mut last_touch_action = std::time::Instant::now();
         let mut last_touch_time = std::time::Instant::now();
         let mut last_kernel_wake = std::time::Instant::now() - Duration::from_secs(10);
+        let mut last_menu_tap = std::time::Instant::now() - Duration::from_secs(10);
         let mut prev_screen = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
         let mut nav_history: Vec<ScreenState> = Vec::new();
 
@@ -719,7 +720,8 @@ fn spawn_input_listener(
                            vib: &Arc<Mutex<Vibrator>>,
                            calendar: &Arc<Mutex<calendar::CalendarState>>,
                            prev_screen: &mut ScreenState,
-                           nav_history: &mut Vec<ScreenState>|
+                           nav_history: &mut Vec<ScreenState>,
+                           last_menu_tap: &mut std::time::Instant|
          -> bool {
             let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
             let default_scr = if let Ok(c) = config.read() { c.initial_screen } else { ScreenState::Screensaver };
@@ -769,13 +771,21 @@ fn spawn_input_listener(
                     false
                 }
                 NavButton::Recents => {
-                    let next_scr = if *prev_screen != cur_scr {
-                        *prev_screen
+                    let now_tap = std::time::Instant::now();
+                    let is_double_tap = now_tap.duration_since(*last_menu_tap) <= Duration::from_millis(450);
+                    let next_scr = if is_double_tap {
+                        *last_menu_tap = now_tap - Duration::from_secs(10);
+                        ScreenState::Menu
                     } else {
-                        match cur_scr {
-                            ScreenState::Screensaver => ScreenState::Menu,
-                            ScreenState::Menu => ScreenState::Screensaver,
-                            ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
+                        *last_menu_tap = now_tap;
+                        if *prev_screen != cur_scr {
+                            *prev_screen
+                        } else {
+                            match cur_scr {
+                                ScreenState::Screensaver => ScreenState::Menu,
+                                ScreenState::Menu => ScreenState::Screensaver,
+                                ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
+                            }
                         }
                     };
                     if next_scr != cur_scr {
@@ -1055,19 +1065,19 @@ fn spawn_input_listener(
                                     }
                                     // Discrete KEY_MENU (139) / KEY_APPSELECT (580) -> Android Recents switch
                                     else if ev.code == 139 || ev.code == 580 || ev.code == 217 {
-                                        if perform_nav(NavButton::Recents, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
+                                        if perform_nav(NavButton::Recents, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history, &mut last_menu_tap) {
                                             changed = true;
                                         }
                                     }
                                     // Discrete KEY_HOMEPAGE (172) -> Android Home
                                     else if ev.code == 172 {
-                                        if perform_nav(NavButton::Home, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
+                                        if perform_nav(NavButton::Home, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history, &mut last_menu_tap) {
                                             changed = true;
                                         }
                                     }
                                     // Discrete KEY_BACK (158) -> Android Back
                                     else if ev.code == 158 {
-                                        if perform_nav(NavButton::Back, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
+                                        if perform_nav(NavButton::Back, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history, &mut last_menu_tap) {
                                             changed = true;
                                         }
                                     }
@@ -1112,7 +1122,7 @@ fn spawn_input_listener(
                                                 } else {
                                                     NavButton::Back
                                                 };
-                                                if perform_nav(btn, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history) {
+                                                if perform_nav(btn, &screen, &config, &vib, &calendar, &mut prev_screen, &mut nav_history, &mut last_menu_tap) {
                                                     changed = true;
                                                 }
                                             }
