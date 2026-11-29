@@ -786,7 +786,13 @@ fn spawn_input_listener(
                         }
                     } else {
                         *last_menu_tap = now_tap;
-                        ScreenState::Menu
+                        if cur_scr != ScreenState::Menu {
+                            ScreenState::Menu
+                        } else if *prev_screen != ScreenState::Menu {
+                            *prev_screen
+                        } else {
+                            ScreenState::Screensaver
+                        }
                     };
                     if next_scr != cur_scr {
                         if nav_history.last().copied() != Some(cur_scr) {
