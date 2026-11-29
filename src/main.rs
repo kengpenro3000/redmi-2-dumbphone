@@ -576,6 +576,21 @@ fn exit_sleep_power_state() {
     }
 }
 
+fn rebind_touchscreen() {
+    let unbind_path = "/sys/bus/i2c/drivers/edt_ft5x06/unbind";
+    let bind_path = "/sys/bus/i2c/drivers/edt_ft5x06/bind";
+    if Path::new(unbind_path).exists() && Path::new(bind_path).exists() {
+        let _ = fs::write(unbind_path, "2-0038\n");
+        thread::sleep(Duration::from_millis(150));
+        let _ = fs::write(bind_path, "2-0038\n");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn enter_kernel_suspend() -> bool {
+    fs::write("/sys/power/state", "mem\n").is_ok()
+}
+
 // =========================================================================
 // DISPLAY POWER & SLEEP MANAGER
 // =========================================================================
@@ -616,15 +631,7 @@ impl DisplayPowerManager {
 // =========================================================================
 // HARDWARE INPUT LISTENER (Volume keys + Touchscreen + Capacitive buttons)
 // =========================================================================
-fn spawn_input_listener(
-    bl: Arc<Mutex<Option<BacklightManager>>>,
-    vib: Arc<Mutex<Vibrator>>,
-    screen: Arc<RwLock<ScreenState>>,
-    wakeup: Arc<(Mutex<bool>, Condvar)>,
-    config: Arc<RwLock<AppConfig>>,
-    is_sleeping: Arc<AtomicBool>,
-    last_activity: Arc<Mutex<std::time::Instant>>,
-) -> bool {
+fn open_input_devices() -> (Vec<fs::File>, Vec<libc::pollfd>) {
     let mut fds = Vec::new();
     if let Ok(entries) = fs::read_dir("/dev/input") {
         for entry in entries.flatten() {
@@ -636,28 +643,42 @@ fn spawn_input_listener(
             }
         }
     }
+    let poll_fds = fds
+        .iter()
+        .map(|f| libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    (fds, poll_fds)
+}
 
-    if fds.is_empty() {
+fn spawn_input_listener(
+    bl: Arc<Mutex<Option<BacklightManager>>>,
+    vib: Arc<Mutex<Vibrator>>,
+    screen: Arc<RwLock<ScreenState>>,
+    wakeup: Arc<(Mutex<bool>, Condvar)>,
+    config: Arc<RwLock<AppConfig>>,
+    is_sleeping: Arc<AtomicBool>,
+    last_activity: Arc<Mutex<std::time::Instant>>,
+) -> bool {
+    let (initial_fds, initial_poll_fds) = open_input_devices();
+
+    if initial_fds.is_empty() {
         return false;
     }
 
     thread::spawn(move || {
-        let poll_fds: Vec<libc::pollfd> = fds
-            .iter()
-            .map(|f| libc::pollfd {
-                fd: f.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-
-        let mut poll_fds_copy = poll_fds;
+        let mut _fds = initial_fds;
+        let mut poll_fds_copy = initial_poll_fds;
         let mut cur_x: i32 = -1;
         let mut cur_y: i32 = -1;
         let mut tracking_active = false;
         let mut new_touch_started = false;
         let mut last_touch_action = std::time::Instant::now();
         let mut last_touch_time = std::time::Instant::now();
+        let mut last_kernel_wake = std::time::Instant::now() - Duration::from_secs(10);
         let mut prev_screen = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
 
         let mut display_power = DisplayPowerManager::new(
@@ -696,6 +717,28 @@ fn spawn_input_listener(
                         if let Ok(_flag) = lock.lock() {
                             cvar.notify_all();
                         }
+                        if enter_kernel_suspend() {
+                            last_kernel_wake = std::time::Instant::now();
+                            rebind_touchscreen();
+                            let (new_fds, new_poll_fds) = open_input_devices();
+                            if !new_fds.is_empty() {
+                                _fds = new_fds;
+                                poll_fds_copy = new_poll_fds;
+                            }
+                            if let Ok(mut lock) = bl.lock() {
+                                display_power.wake(&mut *lock);
+                            }
+                            is_sleeping.store(false, Ordering::SeqCst);
+                            if let Ok(mut l) = last_activity.lock() {
+                                *l = std::time::Instant::now();
+                            }
+                            let (lock, cvar) = &*wakeup;
+                            if let Ok(mut flag) = lock.lock() {
+                                *flag = true;
+                                cvar.notify_all();
+                            }
+                            continue;
+                        }
                     }
                 }
             }
@@ -710,7 +753,8 @@ fn spawn_input_listener(
                 }
             } else if ret > 0 {
                 let mut changed = false;
-                for pfd in &poll_fds_copy {
+                let mut need_reopen = false;
+                'pfd_loop: for pfd in &poll_fds_copy {
                     if (pfd.revents & libc::POLLIN) != 0 {
                         let mut ev_buf: [libc::input_event; 32] = unsafe { std::mem::zeroed() };
                         let bytes = unsafe {
@@ -725,21 +769,46 @@ fn spawn_input_listener(
                             for ev in &ev_buf[..count] {
                                 // 0. Check for Power key (KEY_POWER = 116)
                                 if ev.type_ == 1 && ev.code == 116 && ev.value == 1 {
+                                    if std::time::Instant::now().duration_since(last_kernel_wake) < Duration::from_millis(500) {
+                                        continue;
+                                    }
                                     let now_sleeping = !is_sleeping.load(Ordering::SeqCst);
                                     let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
 
                                     if now_sleeping {
                                         // Enter sleep
+                                        if let Ok(mut v) = vib.lock() {
+                                            v.pulse_scaled(26, 30, global_v);
+                                        }
+                                        thread::sleep(Duration::from_millis(35));
                                         if let Ok(mut lock) = bl.lock() {
                                             display_power.sleep(&mut *lock);
                                         }
                                         is_sleeping.store(true, Ordering::SeqCst);
-                                        if let Ok(mut v) = vib.lock() {
-                                            v.pulse_scaled(26, 30, global_v);
-                                        }
                                         let (lock, cvar) = &*wakeup;
                                         if let Ok(_flag) = lock.lock() {
                                             cvar.notify_all();
+                                        }
+                                        if enter_kernel_suspend() {
+                                            last_kernel_wake = std::time::Instant::now();
+                                            rebind_touchscreen();
+                                            need_reopen = true;
+                                            if let Ok(mut lock) = bl.lock() {
+                                                display_power.wake(&mut *lock);
+                                            }
+                                            is_sleeping.store(false, Ordering::SeqCst);
+                                            if let Ok(mut l) = last_activity.lock() {
+                                                *l = std::time::Instant::now();
+                                            }
+                                            if let Ok(mut v) = vib.lock() {
+                                                v.pulse_scaled(30, 35, global_v);
+                                            }
+                                            let (lock, cvar) = &*wakeup;
+                                            if let Ok(mut flag) = lock.lock() {
+                                                *flag = true;
+                                                cvar.notify_all();
+                                            }
+                                            break 'pfd_loop;
                                         }
                                     } else {
                                         // Wake up
@@ -1147,6 +1216,13 @@ fn spawn_input_listener(
                         }
                     }
                 }
+                if need_reopen {
+                    let (new_fds, new_poll_fds) = open_input_devices();
+                    if !new_fds.is_empty() {
+                        _fds = new_fds;
+                        poll_fds_copy = new_poll_fds;
+                    }
+                }
                 if changed {
                     let (lock, cvar) = &*wakeup;
                     if let Ok(mut flag) = lock.lock() {
@@ -1371,6 +1447,9 @@ struct RawTerminal;
 
 impl RawTerminal {
     fn enter() -> Self {
+        let _ = std::process::Command::new("/usr/sbin/setfont")
+            .args(["-C", "/dev/tty1", "zed-mono-32m"])
+            .status();
         unsafe {
             let mut termios: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(libc::STDIN_FILENO, &mut termios) == 0 {
