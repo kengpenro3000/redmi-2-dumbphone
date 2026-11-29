@@ -1191,8 +1191,8 @@ fn spawn_input_listener(
                                                         v.pulse_scaled(26, 30, global_v);
                                                     }
                                                 } else if cur_scr == ScreenState::Settings {
-                                                    // Settings screen interaction (matches 37-line boxed layout on 720x1280)
-                                                    if cur_y >= 160 && cur_y <= 295 {
+                                                    // Settings screen interaction (matches spaced 37-line layout on 720x1280)
+                                                    if cur_y >= 192 && cur_y <= 325 {
                                                         // 1. Vibration control: Toggle ON/OFF
                                                         let was_or_is_enabled = if let Ok(mut c) = config.write() {
                                                             let prev = c.vibration_enabled;
@@ -1213,7 +1213,7 @@ fn spawn_input_listener(
                                                             }
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 295 && cur_y <= 425 {
+                                                    } else if cur_y > 325 && cur_y <= 490 {
                                                         // 2. Initial Screen: [ Заставка ] [ Меню ]
                                                         if let Ok(mut c) = config.write() {
                                                             if cur_x < 360 {
@@ -1227,7 +1227,7 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 425 && cur_y <= 560 {
+                                                    } else if cur_y > 490 && cur_y <= 655 {
                                                         // 3. Sleep Timeout: [ 1м ] [ 5м ] [ 10м ] [ 30м ] [ Выкл ]
                                                         if let Ok(mut c) = config.write() {
                                                             if cur_x < 150 {
@@ -1247,11 +1247,11 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 560 && cur_y <= 975 {
-                                                        // 4. Tile mapping (2x3 grid)
-                                                        let slot_idx = if cur_y <= 715 {
+                                                    } else if cur_y > 655 && cur_y <= 1005 {
+                                                        // 4. Tile mapping (2x3 grid: rows 22..24, 25..27, 28..30)
+                                                        let slot_idx = if cur_y <= 800 {
                                                             if cur_x < 360 { 0 } else { 1 }
-                                                        } else if cur_y <= 845 {
+                                                        } else if cur_y <= 896 {
                                                             if cur_x < 360 { 2 } else { 3 }
                                                         } else {
                                                             if cur_x < 360 { 4 } else { 5 }
@@ -1264,7 +1264,7 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 975 && cur_y <= 1280 {
+                                                    } else if cur_y > 1005 && cur_y <= 1280 {
                                                         // 5. [ ← Сохранить и в Меню ] button
                                                         prev_screen = ScreenState::Settings;
                                                         if let Ok(mut s) = screen.write() {
@@ -2255,8 +2255,9 @@ fn render_settings(
     let title_centered = center_text(&format!("\x1b[1;33m{}\x1b[0m", title), title.chars().count(), cols);
     let _ = writeln!(buf, "{}\x1b[K\r", title_centered);
 
-    // Line 5: Thick separator
+    // Line 5: Thick separator + Line 6: blank spacer
     let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
+    let _ = writeln!(buf, "\x1b[K\r");
 
     // Helper for 2-column 3-line boxed toggle buttons (each 20 chars wide)
     let make_pair_box = |active: bool, color_on: &str, label: &str| -> (String, String, String) {
@@ -2288,18 +2289,20 @@ fn render_settings(
     let _ = writeln!(buf, " {}   {}\x1b[K\r", v_on_t, v_off_t);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", v_on_m, v_off_m);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", v_on_b, v_off_b);
+    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
 
-    // Line 10: Section 2 Header
+    // Section 2 Header
     let _ = writeln!(buf, " \x1b[1;36m▶ 2. СТАРТОВЫЙ ЭКРАН:\x1b[0m\x1b[K\r");
 
-    // Lines 11..13: Boxed Initial Screen buttons
+    // Boxed Initial Screen buttons
     let (s_scr_t, s_scr_m, s_scr_b) = make_pair_box(cfg.initial_screen != ScreenState::Menu, "\x1b[1;32m", "Заставка");
     let (s_men_t, s_men_m, s_men_b) = make_pair_box(cfg.initial_screen == ScreenState::Menu, "\x1b[1;32m", "Меню");
     let _ = writeln!(buf, " {}   {}\x1b[K\r", s_scr_t, s_men_t);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", s_scr_m, s_men_m);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", s_scr_b, s_men_b);
+    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
 
-    // Line 14: Section 3 Header (Sleep Timeout)
+    // Section 3 Header (Sleep Timeout)
     let _ = writeln!(buf, " \x1b[1;36m▶ 3. АВТОСОН (ТАЙМАУТ):\x1b[0m\x1b[K\r");
 
     // Lines 15..17: Boxed 5-way timeout selector (1м, 5м, 10м, 30м, Выкл)
@@ -2322,11 +2325,9 @@ fn render_settings(
     let _ = writeln!(buf, "  {} {} {} {} {}\x1b[K\r", t1_t, t5_t, t10_t, t30_t, tn_t);
     let _ = writeln!(buf, "  {} {} {} {} {}\x1b[K\r", t1_m, t5_m, t10_m, t30_m, tn_m);
     let _ = writeln!(buf, "  {} {} {} {} {}\x1b[K\r", t1_b, t5_b, t10_b, t30_b, tn_b);
+    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
 
-    // Line 18: Separator
-    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
-
-    // Line 19: Section 4 Header
+    // Section 4 Header
     let _ = writeln!(buf, " \x1b[1;36m▶ 4. ПЛИТКИ МЕНЮ (тап меняет):\x1b[0m\x1b[K\r");
 
     // Tiles display helper: 20 chars wide box
@@ -2353,27 +2354,23 @@ fn render_settings(
     let (t4_top, t4_mid, t4_bot) = make_tile_btn(5, cfg.tiles[4]);
     let (t5_top, t5_mid, t5_bot) = make_tile_btn(6, cfg.tiles[5]);
 
-    // Lines 20..22: Row 1 of tiles
+    // Row 1 of tiles
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_top, t1_top);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_mid, t1_mid);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_bot, t1_bot);
-    let _ = writeln!(buf, "\x1b[K\r"); // Line 23
 
-    // Lines 24..26: Row 2 of tiles
+    // Row 2 of tiles
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_top, t3_top);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_mid, t3_mid);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_bot, t3_bot);
-    let _ = writeln!(buf, "\x1b[K\r"); // Line 27
 
-    // Lines 28..30: Row 3 of tiles
+    // Row 3 of tiles
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_top, t5_top);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_mid, t5_mid);
     let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_bot, t5_bot);
+    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
 
-    // Line 31: Separator
-    let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
-
-    // Lines 32..34: Back button
+    // Back button
     let back_top = " \x1b[1;32m┌─────────────────────────────────────────┐\x1b[0m";
     let back_mid = " \x1b[1;32m│         [ ← Сохранить и в Меню ]        │\x1b[0m";
     let back_bot = " \x1b[1;32m└─────────────────────────────────────────┘\x1b[0m";
@@ -2381,15 +2378,10 @@ fn render_settings(
     let _ = writeln!(buf, "{}\x1b[K\r", back_mid);
     let _ = writeln!(buf, "{}\x1b[K\r", back_bot);
 
-    // Line 35: Padding
+    // Spacer
     let _ = writeln!(buf, "\x1b[K\r");
 
-    // Line 36: Bottom hint
-    let hint = "[ Кнопка «Назад» для возврата ]";
-    let centered_hint = center_text(hint, hint.chars().count(), cols);
-    let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_hint);
-
-    // Line 37: Bottom border (NO NEWLINE!)
+    // Bottom border (NO NEWLINE!)
     let _ = write!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
 
     buf
