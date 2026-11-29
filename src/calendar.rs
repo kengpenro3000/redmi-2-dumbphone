@@ -1,5 +1,5 @@
 use crate::{center_text, estimate_compact_time_string, strip_ansi_len, BatteryInfo};
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,7 @@ pub struct CalendarEvent {
     pub recur: Recurrence,
     pub done: bool,
     pub title: String,
+    pub spent_secs: u64,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -52,7 +53,6 @@ pub enum CalendarMode {
 pub enum CalendarTouchOutcome {
     Stay,
     Changed,
-    BackToMenu,
 }
 
 pub struct CalendarState {
@@ -113,6 +113,7 @@ impl CalendarState {
                 let recur = Recurrence::from_str(cols[3]);
                 let done = cols[4] == "1";
                 let title = cols[5].to_string();
+                let spent_secs: u64 = cols.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
                 if id > max_id {
                     max_id = id;
                 }
@@ -124,6 +125,7 @@ impl CalendarState {
                     recur,
                     done,
                     title,
+                    spent_secs,
                 });
             }
         }
@@ -149,14 +151,15 @@ impl CalendarState {
             let clean_title = ev.title.replace(['\t', '\n', '\r'], " ");
             let _ = writeln!(
                 out,
-                "{}\t{}\t{:02}:{:02}\t{}\t{}\t{}",
+                "{}\t{}\t{:02}:{:02}\t{}\t{}\t{}\t{}",
                 ev.id,
                 ev.date.format("%Y-%m-%d"),
                 ev.hour,
                 ev.minute,
                 ev.recur.as_str(),
                 if ev.done { 1 } else { 0 },
-                clean_title
+                clean_title,
+                ev.spent_secs
             );
         }
         let _ = fs::write(path, out);
@@ -181,6 +184,20 @@ impl CalendarState {
             .filter(|ev| Self::matches_date(ev, date))
             .collect();
         list.sort_by_key(|ev| (ev.hour, ev.minute, ev.id));
+        list
+    }
+
+    pub fn today_tasks_by_proximity(&self, now: chrono::DateTime<Local>) -> Vec<&CalendarEvent> {
+        let today = now.date_naive();
+        let now_mins = (now.hour() * 60 + now.minute()) as i32;
+        let mut list = self.events_for_date(today);
+        list.sort_by_key(|ev| {
+            let ev_mins = (ev.hour as i32) * 60 + (ev.minute as i32);
+            let diff = ev_mins - now_mins;
+            let done_rank = if ev.done { 1 } else { 0 };
+            let past_rank = if diff < 0 { 1 } else { 0 };
+            (done_rank, past_rank, diff.abs(), ev.hour, ev.minute, ev.id)
+        });
         list
     }
 
@@ -260,6 +277,7 @@ impl CalendarState {
             recur: self.draft_recur,
             done: false,
             title,
+            spent_secs: 0,
         };
         self.next_id += 1;
         self.events.push(ev);
@@ -277,6 +295,27 @@ impl CalendarState {
     pub fn delete_event(&mut self, id: u64) {
         self.events.retain(|e| e.id != id);
         self.save();
+    }
+
+    pub fn add_spent_secs(&mut self, id: u64, secs: u64) {
+        if secs == 0 {
+            return;
+        }
+        if let Some(ev) = self.events.iter_mut().find(|e| e.id == id) {
+            ev.spent_secs = ev.spent_secs.saturating_add(secs);
+            self.save();
+        }
+    }
+}
+
+pub fn format_duration(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{:02}:{:02}", m, s)
     }
 }
 
@@ -333,8 +372,8 @@ pub fn handle_calendar_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) ->
 }
 
 fn handle_month_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> CalendarTouchOutcome {
-    // Row 3 (y: 90..155): Month switcher [ ◀ ]  MONTH YYYY  [ ▶ ]
-    if (90..=155).contains(&cur_y) {
+    // Row 3 (y: 108..144): Month switcher [ ◀ ]  MONTH YYYY  [ ▶ ]
+    if (100..=165).contains(&cur_y) {
         if cur_x < 200 {
             cal.prev_month();
         } else if cur_x > 520 {
@@ -345,10 +384,10 @@ fn handle_month_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calend
         return CalendarTouchOutcome::Changed;
     }
 
-    // Rows 5..10 (y: 160..352): 6x7 day grid
-    if (160..=352).contains(&cur_y) {
-        let row_idx = ((cur_y - 160) / 32).clamp(0, 5) as u32;
-        let col_idx = ((cur_x * 7) / 720).clamp(0, 6) as u32;
+    // Rows 5..10 (y: 180..396): 6x7 day grid (36px/row, 5 chars/col starting at x=36..666)
+    if (180..=396).contains(&cur_y) {
+        let row_idx = ((cur_y - 180) / 36).clamp(0, 5) as u32;
+        let col_idx = (((cur_x - 36).max(0) * 7) / 630).clamp(0, 6) as u32;
         let first_day = NaiveDate::from_ymd_opt(cal.view_year, cal.view_month, 1).unwrap_or(cal.selected_date);
         let offset = first_day.weekday().num_days_from_monday();
         let cell = row_idx * 7 + col_idx;
@@ -363,9 +402,9 @@ fn handle_month_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calend
         return CalendarTouchOutcome::Stay;
     }
 
-    // Rows 12..26 (y: 384..864): up to 5 event cards (96px each)
-    if (384..=864).contains(&cur_y) {
-        let slot = ((cur_y - 384) / 96) as usize;
+    // Rows 12..26 (y: 432..972): up to 5 event cards (108px each)
+    if (432..=972).contains(&cur_y) {
+        let slot = ((cur_y - 432) / 108) as usize;
         let day_events: Vec<u64> = cal.events_for_date(cal.selected_date).iter().map(|e| e.id).collect();
         if let Some(&ev_id) = day_events.get(slot) {
             if cur_x >= 590 {
@@ -378,22 +417,18 @@ fn handle_month_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calend
         return CalendarTouchOutcome::Stay;
     }
 
-    // Rows 28..31 (y: 880..1040): [ + Задача ] | [ ← В Меню ]
-    if (880..=1060).contains(&cur_y) {
-        if cur_x < 360 {
-            cal.open_add_event();
-            return CalendarTouchOutcome::Changed;
-        } else {
-            return CalendarTouchOutcome::BackToMenu;
-        }
+    // Rows 28..30 (y: 1008..1116): [ + Добавить ]
+    if (990..=1150).contains(&cur_y) {
+        cal.open_add_event();
+        return CalendarTouchOutcome::Changed;
     }
 
     CalendarTouchOutcome::Stay
 }
 
 fn handle_add_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> CalendarTouchOutcome {
-    // Rows 5..7 (y: 160..256): Time picker [ - ] HH [ + ] : [ - ] MM [ + ]
-    if (160..=256).contains(&cur_y) {
+    // Rows 5..7 (y: 180..288): Time picker [ - ] HH [ + ] : [ - ] MM [ + ]
+    if (180..=288).contains(&cur_y) {
         if cur_x < 150 {
             cal.draft_hour = if cal.draft_hour == 0 { 23 } else { cal.draft_hour - 1 };
         } else if cur_x < 340 {
@@ -406,8 +441,8 @@ fn handle_add_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calendar
         return CalendarTouchOutcome::Changed;
     }
 
-    // Rows 9..11 (y: 288..384): Recurrence [Разово] [День] [Неделя] [Год 🎂]
-    if (288..=384).contains(&cur_y) {
+    // Rows 9..11 (y: 324..432): Recurrence [Разово] [День] [Неделя] [Год ★]
+    if (324..=432).contains(&cur_y) {
         cal.draft_recur = if cur_x < 180 {
             Recurrence::None
         } else if cur_x < 360 {
@@ -423,8 +458,8 @@ fn handle_add_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calendar
         return CalendarTouchOutcome::Changed;
     }
 
-    // Rows 13..15 (y: 416..512): Quick title presets
-    if (416..=512).contains(&cur_y) {
+    // Rows 13..15 (y: 468..576): Quick title presets
+    if (468..=576).contains(&cur_y) {
         cal.draft_title = if cur_x < 180 {
             "Задача".to_string()
         } else if cur_x < 360 {
@@ -437,10 +472,10 @@ fn handle_add_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calendar
         return CalendarTouchOutcome::Changed;
     }
 
-    // Rows 16..21 (y: 512..704): 3 rows of Russian keys (64px per row)
-    if (512..704).contains(&cur_y) {
-        let r = ((cur_y - 512) / 64).clamp(0, 2) as usize;
-        let c = ((cur_x * 11) / 720).clamp(0, 10) as usize;
+    // Rows 16..21 (y: 576..792): 3 rows of Russian keys (72px per row, cols 3..36 = 54..648px)
+    if (576..792).contains(&cur_y) {
+        let r = ((cur_y - 576) / 72).clamp(0, 2) as usize;
+        let c = (((cur_x - 54).max(0) * 11) / 594).clamp(0, 10) as usize;
         let key = KB_ROWS[r][c];
         if key == "⌫" {
             cal.draft_title.pop();
@@ -450,8 +485,8 @@ fn handle_add_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calendar
         return CalendarTouchOutcome::Changed;
     }
 
-    // Rows 22..23 (y: 704..768): [ Пробел ] | [ Очистить ]
-    if (704..768).contains(&cur_y) {
+    // Rows 22..23 (y: 792..864): [ Пробел ] | [ Очистить ]
+    if (792..864).contains(&cur_y) {
         if cur_x < 360 {
             if cal.draft_title.chars().count() < 24 {
                 cal.draft_title.push(' ');
@@ -462,8 +497,8 @@ fn handle_add_touch(cur_x: i32, cur_y: i32, cal: &mut CalendarState) -> Calendar
         return CalendarTouchOutcome::Changed;
     }
 
-    // Rows 24..27 (y: 768..900): [ ✓ Сохранить ] | [ ✕ Отмена ]
-    if (768..=920).contains(&cur_y) {
+    // Rows 24..26 (y: 864..990): [ ✓ Сохранить ] | [ ✕ Отмена ]
+    if (864..=990).contains(&cur_y) {
         if cur_x < 360 {
             cal.save_draft();
         } else {
@@ -482,11 +517,11 @@ fn render_header(buf: &mut String, cols: usize, bat: &BatteryInfo, smoothed_curr
     let (bat_color, icon) = if bat.is_charging {
         ("\x1b[1;32m", "⚡")
     } else if bat.capacity <= 15 {
-        ("\x1b[1;31m", "🪫")
+        ("\x1b[1;31m", "")
     } else if bat.capacity <= 30 {
-        ("\x1b[1;33m", "🔋")
+        ("\x1b[1;33m", "")
     } else {
-        ("\x1b[1;32m", "🔋")
+        ("\x1b[1;32m", "")
     };
 
     let border_h = "═".repeat(cols);
@@ -530,7 +565,7 @@ fn render_month_and_day(
     // Row 3: Month switcher
     let title = format!("{} {}", month_name_ru(cal.view_month), cal.view_year);
     let title_w = title.chars().count();
-    let side_pad = cols.saturating_sub(14 + title_w) / 2;
+    let side_pad = cols.saturating_sub(11 + title_w) / 2;
     let _ = writeln!(
         buf,
         " \x1b[1;33m[ ◀ ]\x1b[0m{}\x1b[1;37m{}\x1b[0m{}\x1b[1;33m[ ▶ ]\x1b[0m\x1b[K\r",
@@ -539,8 +574,8 @@ fn render_month_and_day(
         " ".repeat(side_pad)
     );
 
-    // Row 4: Weekday header (6 chars per col, 7 cols = 42 + 1 left margin)
-    let _ = writeln!(buf, " \x1b[1;36m  Пн    Вт    Ср    Чт    Пт   \x1b[1;31m Сб    Вс\x1b[0m\x1b[K\r");
+    // Row 4: Weekday header (5 chars per col, 7 cols = 35 + 2 left margin = 37 <= 40)
+    let _ = writeln!(buf, "  \x1b[1;36m Пн   Вт   Ср   Чт   Пт  \x1b[1;31m Сб   Вс\x1b[0m\x1b[K\r");
 
     // Rows 5..10: 6x7 day grid
     let today = Local::now().date_naive();
@@ -549,11 +584,11 @@ fn render_month_and_day(
     let max_d = days_in_month(cal.view_year, cal.view_month);
 
     for row in 0..6u32 {
-        let mut line = String::from(" ");
+        let mut line = String::from("  ");
         for col in 0..7u32 {
             let cell = row * 7 + col;
             if cell < offset || (cell - offset + 1) > max_d {
-                line.push_str("      ");
+                line.push_str("     ");
                 continue;
             }
             let day = cell - offset + 1;
@@ -570,17 +605,21 @@ fn render_month_and_day(
             let is_today = d == today;
 
             if is_sel {
-                let _ = write!(line, "\x1b[1;30;42m {:2}{} \x1b[0m ", day, mark);
+                let _ = write!(line, "\x1b[30;42m {:2}{}\x1b[0m ", day, mark);
             } else if is_today {
-                let _ = write!(line, "\x1b[1;36m[{:2}{}]\x1b[0m", day, mark);
+                if mark == " " {
+                    let _ = write!(line, "\x1b[1;36m[{:2}]\x1b[0m ", day);
+                } else {
+                    let _ = write!(line, "\x1b[1;36m[{:2}{}]\x1b[0m", day, mark);
+                }
             } else if has_yearly {
-                let _ = write!(line, "\x1b[1;35m {:2}{} \x1b[0m ", day, mark);
+                let _ = write!(line, "\x1b[1;35m {:2}{}\x1b[0m ", day, mark);
             } else if has_any {
-                let _ = write!(line, "\x1b[1;33m {:2}{} \x1b[0m ", day, mark);
+                let _ = write!(line, "\x1b[1;33m {:2}{}\x1b[0m ", day, mark);
             } else if col >= 5 {
-                let _ = write!(line, "\x1b[31m {:2}  \x1b[0m ", day);
+                let _ = write!(line, "\x1b[1;31m {:2} \x1b[0m ", day);
             } else {
-                let _ = write!(line, "\x1b[37m {:2}  \x1b[0m ", day);
+                let _ = write!(line, "\x1b[1;37m {:2} \x1b[0m ", day);
             }
         }
         let _ = writeln!(buf, "{}\x1b[K\r", line);
@@ -610,10 +649,14 @@ fn render_month_and_day(
                     }
                 }
             };
-            let text_raw = format!("[{}] {:02}:{:02} {}", icon, ev.hour, ev.minute, ev.title);
-            let truncated: String = text_raw.chars().take(33).collect();
-            let pad = 33usize.saturating_sub(truncated.chars().count());
-            let _ = writeln!(buf, " {}┌───────────────────────────────────┬───┐\x1b[0m\x1b[K\r", color);
+            let text_raw = if ev.spent_secs > 0 {
+                format!("[{}] {:02}:{:02} {} ({})", icon, ev.hour, ev.minute, ev.title, format_duration(ev.spent_secs))
+            } else {
+                format!("[{}] {:02}:{:02} {}", icon, ev.hour, ev.minute, ev.title)
+            };
+            let truncated: String = text_raw.chars().take(30).collect();
+            let pad = 30usize.saturating_sub(truncated.chars().count());
+            let _ = writeln!(buf, " {}┌────────────────────────────────┬───┐\x1b[0m\x1b[K\r", color);
             let _ = writeln!(
                 buf,
                 " {}│ {}{} │ \x1b[1;31m×\x1b[0m{} │\x1b[0m\x1b[K\r",
@@ -622,11 +665,11 @@ fn render_month_and_day(
                 " ".repeat(pad),
                 color
             );
-            let _ = writeln!(buf, " {}└───────────────────────────────────┴───┘\x1b[0m\x1b[K\r", color);
+            let _ = writeln!(buf, " {}└────────────────────────────────┴───┘\x1b[0m\x1b[K\r", color);
         } else if slot == 0 {
             let _ = writeln!(buf, "\x1b[K\r");
-            let msg = "На этот день задач и событий нет";
-            let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", center_text(msg, msg.chars().count(), cols));
+            let msg = " —";
+            let _ = writeln!(buf, "\x1b[37m{}\x1b[0m\x1b[K\r", center_text(msg, msg.chars().count(), cols));
             let _ = writeln!(buf, "\x1b[K\r");
         } else {
             let _ = writeln!(buf, "\x1b[K\r");
@@ -638,16 +681,12 @@ fn render_month_and_day(
     // Row 27: Separator
     let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
 
-    // Rows 28..30: Bottom action buttons
-    let _ = writeln!(buf, " \x1b[1;32m┌──────────────────┐\x1b[0m   \x1b[1;33m┌──────────────────┐\x1b[0m\x1b[K\r");
-    let _ = writeln!(buf, " \x1b[1;32m│   + Добавить     │\x1b[0m   \x1b[1;33m│    ← В Меню      │\x1b[0m\x1b[K\r");
-    let _ = writeln!(buf, " \x1b[1;32m└──────────────────┘\x1b[0m   \x1b[1;33m└──────────────────┘\x1b[0m\x1b[K\r");
+    // Rows 28..30: Bottom action button (centered)
+    let _ = writeln!(buf, " \x1b[1;32m┌────────────────────────────────────┐\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, " \x1b[1;32m│            + Добавить              │\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, " \x1b[1;32m└────────────────────────────────────┘\x1b[0m\x1b[K\r");
 
-    // Row 31: Hint
-    let hint = "Тап по дню: выбор | По задаче: ✓ | ×: удал.";
-    let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", center_text(hint, hint.chars().count(), cols));
-
-    // Row 32: Bottom border (NO NEWLINE)
+    // Row 31: Bottom border (NO NEWLINE)
     let _ = write!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
     buf
 }
@@ -668,7 +707,7 @@ fn render_add_event(
     // Row 3: Title
     let _ = writeln!(
         buf,
-        " \x1b[1;32m+ НОВОЕ СОБЫТИЕ: {}\x1b[0m\x1b[K\r",
+        " \x1b[1;32m+ {}\x1b[0m\x1b[K\r",
         cal.selected_date.format("%d.%m.%Y")
     );
     // Row 4: Separator
@@ -684,18 +723,18 @@ fn render_add_event(
     let _ = writeln!(buf, " \x1b[1;36m└───┘    └───┘     └───┘    └───┘\x1b[0m\x1b[K\r");
 
     // Row 8: Recurrence label
-    let _ = writeln!(buf, " \x1b[1;36m▶ ПОВТОР:\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, " \x1b[1;36m\x1b[0m\x1b[K\r");
 
-    // Rows 9..11: 4 recurrence boxes
+    // Rows 9..11: 4 recurrence boxes (9 chars each: 1+9*4+3 = 40)
     let make_rec_box = |active: bool, label: &str| -> (String, String, String) {
-        let color = if active { "\x1b[1;32m" } else { "\x1b[2;37m" };
+        let color = if active { "\x1b[1;32m" } else { "\x1b[37m" };
         let m = if active { "●" } else { " " };
         let txt = format!("{}{}", m, label);
-        let pad = 8usize.saturating_sub(txt.chars().count());
+        let pad = 7usize.saturating_sub(txt.chars().count());
         (
-            format!("{}┌────────┐\x1b[0m", color),
+            format!("{}┌───────┐\x1b[0m", color),
             format!("{}│{}{}│\x1b[0m", color, txt, " ".repeat(pad)),
-            format!("{}└────────┘\x1b[0m", color),
+            format!("{}└───────┘\x1b[0m", color),
         )
     };
     let (r0_t, r0_m, r0_b) = make_rec_box(cal.draft_recur == Recurrence::None, "Разово");
@@ -709,37 +748,43 @@ fn render_add_event(
     // Row 12: Title input box
     let _ = writeln!(
         buf,
-        " \x1b[1;36m▶ НАЗВАНИЕ:\x1b[0m \x1b[1;37m{}_\x1b[0m\x1b[K\r",
+        " \x1b[1;36mТекст:\x1b[0m \x1b[1;37m{}_\x1b[0m\x1b[K\r",
         cal.draft_title
     );
 
     // Rows 13..15: Quick presets
     let (p0_t, p0_m, p0_b) = make_rec_box(cal.draft_title == "Задача", "Задача");
     let (p1_t, p1_m, p1_b) = make_rec_box(cal.draft_title == "День рождения", "Д.рожд");
-    let (p2_t, p2_m, p2_b) = make_rec_box(cal.draft_title == "Встреча", "Встреча");
+    let (p2_t, p2_m, p2_b) = make_rec_box(cal.draft_title == "Встреча", "Встреч");
     let (p3_t, p3_m, p3_b) = make_rec_box(cal.draft_title == "Звонок", "Звонок");
     let _ = writeln!(buf, " {} {} {} {}\x1b[K\r", p0_t, p1_t, p2_t, p3_t);
     let _ = writeln!(buf, " {} {} {} {}\x1b[K\r", p0_m, p1_m, p2_m, p3_m);
     let _ = writeln!(buf, " {} {} {} {}\x1b[K\r", p0_b, p1_b, p2_b, p3_b);
 
-    // Rows 16..21: 3-row touch keyboard (2 lines per row = 64px height)
+    // Rows 16..21: 3-row touch keyboard (2 lines per row = 72px height, 3 + 11*3 = 36 <= 40)
     for kb_row in KB_ROWS {
-        let mut line = String::from(" ");
-        for k in kb_row {
-            let _ = write!(line, "[{}] ", k);
+        let mut line = String::from("   ");
+        for (idx, k) in kb_row.iter().enumerate() {
+            if *k == "⌫" {
+                let _ = write!(line, "\x1b[1;31m {} \x1b[1;37m", k);
+            } else if idx + 1 < kb_row.len() {
+                let _ = write!(line, " {} ", k);
+            } else {
+                let _ = write!(line, " {} ", k);
+            }
         }
         let _ = writeln!(buf, "\x1b[1;37m{}\x1b[0m\x1b[K\r", line);
         let _ = writeln!(buf, "\x1b[K\r");
     }
 
     // Rows 22..23: Space & Clear
-    let _ = writeln!(buf, " \x1b[1;33m[     Пробел     ]   [   Очистить   ]\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, "   \x1b[1;33m[    Пробел    ]  [  Очистить  ]\x1b[0m\x1b[K\r");
     let _ = writeln!(buf, "\x1b[K\r");
 
-    // Rows 24..26: Save & Cancel
-    let _ = writeln!(buf, " \x1b[1;32m┌──────────────────┐\x1b[0m   \x1b[1;31m┌──────────────────┐\x1b[0m\x1b[K\r");
-    let _ = writeln!(buf, " \x1b[1;32m│   ✓ Сохранить    │\x1b[0m   \x1b[1;31m│    ✕ Отмена      │\x1b[0m\x1b[K\r");
-    let _ = writeln!(buf, " \x1b[1;32m└──────────────────┘\x1b[0m   \x1b[1;31m└──────────────────┘\x1b[0m\x1b[K\r");
+    // Rows 24..26: Save & Cancel (18 wide each: 1+18+2+18 = 39 <= 40)
+    let _ = writeln!(buf, " \x1b[1;32m┌────────────────┐\x1b[0m  \x1b[1;31m┌────────────────┐\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, " \x1b[1;32m│  ✓ Сохранить   │\x1b[0m  \x1b[1;31m│   ✕ Отмена     │\x1b[0m\x1b[K\r");
+    let _ = writeln!(buf, " \x1b[1;32m└────────────────┘\x1b[0m  \x1b[1;31m└────────────────┘\x1b[0m\x1b[K\r");
 
     // Row 27: Bottom border (NO NEWLINE)
     let _ = write!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);

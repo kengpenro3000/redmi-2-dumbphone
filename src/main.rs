@@ -3,13 +3,14 @@ use std::io::{self, stdout, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 use chrono::{Local, Timelike};
 use std::fmt::Write as FmtWrite;
 
 mod calendar;
+mod timer;
 
 // =========================================================================
 // SCREEN STATE & CONFIG MANAGEMENT
@@ -19,14 +20,16 @@ enum ScreenState {
     Screensaver,
     Menu,
     Calendar,
+    Timer,
     Settings,
 }
 
 impl ScreenState {
-    const ALL: [ScreenState; 4] = [
+    const ALL: [ScreenState; 5] = [
         ScreenState::Screensaver,
         ScreenState::Menu,
         ScreenState::Calendar,
+        ScreenState::Timer,
         ScreenState::Settings,
     ];
 
@@ -35,7 +38,18 @@ impl ScreenState {
             ScreenState::Screensaver => "Заставка",
             ScreenState::Menu => "Меню",
             ScreenState::Calendar => "Календарь",
+            ScreenState::Timer => "Таймер",
             ScreenState::Settings => "Настройки",
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        match self {
+            ScreenState::Screensaver => "Часы, дата, заряд и прогноз",
+            ScreenState::Menu => "Сетка 2×3 для запуска приложений",
+            ScreenState::Calendar => "Задачи по времени и дни рождения",
+            ScreenState::Timer => "Учёт времени выполнения задач",
+            ScreenState::Settings => "Вибрация, старт, сон и плитки",
         }
     }
 
@@ -44,6 +58,7 @@ impl ScreenState {
             ScreenState::Screensaver => "Screensaver",
             ScreenState::Menu => "Menu",
             ScreenState::Calendar => "Calendar",
+            ScreenState::Timer => "Timer",
             ScreenState::Settings => "Settings",
         }
     }
@@ -52,6 +67,7 @@ impl ScreenState {
         match s.trim().to_lowercase().as_str() {
             "menu" | "меню" => ScreenState::Menu,
             "calendar" | "календарь" => ScreenState::Calendar,
+            "timer" | "таймер" => ScreenState::Timer,
             "settings" | "настройки" => ScreenState::Settings,
             _ => ScreenState::Screensaver,
         }
@@ -69,6 +85,7 @@ impl ScreenState {
 enum TileFunction {
     Screensaver,
     Calendar,
+    Timer,
     Settings,
     Empty,
 }
@@ -78,6 +95,7 @@ impl TileFunction {
         match self {
             TileFunction::Screensaver => "Заставка",
             TileFunction::Calendar => "Календарь",
+            TileFunction::Timer => "Таймер",
             TileFunction::Settings => "Настройки",
             TileFunction::Empty => "Пусто",
         }
@@ -86,7 +104,8 @@ impl TileFunction {
     fn next(&self) -> Self {
         match self {
             TileFunction::Screensaver => TileFunction::Calendar,
-            TileFunction::Calendar => TileFunction::Settings,
+            TileFunction::Calendar => TileFunction::Timer,
+            TileFunction::Timer => TileFunction::Settings,
             TileFunction::Settings => TileFunction::Empty,
             TileFunction::Empty => TileFunction::Screensaver,
         }
@@ -96,6 +115,7 @@ impl TileFunction {
         match self {
             TileFunction::Screensaver => "screensaver",
             TileFunction::Calendar => "calendar",
+            TileFunction::Timer => "timer",
             TileFunction::Settings => "settings",
             TileFunction::Empty => "empty",
         }
@@ -105,9 +125,112 @@ impl TileFunction {
         match s.trim().to_lowercase().as_str() {
             "screensaver" | "заставка" => TileFunction::Screensaver,
             "calendar" | "календарь" => TileFunction::Calendar,
+            "timer" | "таймер" => TileFunction::Timer,
             "settings" | "настройки" => TileFunction::Settings,
             _ => TileFunction::Empty,
         }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ColorTheme {
+    Default,
+    Gruvbox,
+    Srcery,
+    Moonfly,
+    Panda,
+    TokyoNight,
+}
+
+impl ColorTheme {
+    const ALL: [ColorTheme; 6] = [
+        ColorTheme::Default,
+        ColorTheme::Gruvbox,
+        ColorTheme::Srcery,
+        ColorTheme::Moonfly,
+        ColorTheme::Panda,
+        ColorTheme::TokyoNight,
+    ];
+
+    fn label(&self) -> &'static str {
+        match self {
+            ColorTheme::Default => "Стандарт",
+            ColorTheme::Gruvbox => "Gruvbox",
+            ColorTheme::Srcery => "Srcery",
+            ColorTheme::Moonfly => "Moonfly",
+            ColorTheme::Panda => "Panda",
+            ColorTheme::TokyoNight => "Tokyo Night",
+        }
+    }
+
+    fn to_str(&self) -> &'static str {
+        match self {
+            ColorTheme::Default => "default",
+            ColorTheme::Gruvbox => "gruvbox",
+            ColorTheme::Srcery => "srcery",
+            ColorTheme::Moonfly => "moonfly",
+            ColorTheme::Panda => "panda",
+            ColorTheme::TokyoNight => "tokyo-night",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "default" | "стандарт" => ColorTheme::Default,
+            "srcery" => ColorTheme::Srcery,
+            "moonfly" => ColorTheme::Moonfly,
+            "panda" => ColorTheme::Panda,
+            "tokyo-night" | "tokyonight" | "tokyo_night" => ColorTheme::TokyoNight,
+            _ => ColorTheme::Gruvbox,
+        }
+    }
+
+    fn cycle(&self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|x| x == self).unwrap_or(0) as isize;
+        let len = Self::ALL.len() as isize;
+        let next = (idx + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+
+    fn palette_osc(&self) -> &'static str {
+        match self {
+            ColorTheme::Default => "\x1b]R",
+            ColorTheme::Gruvbox => {
+                "\x1b]P0282828\x1b]P1cc241d\x1b]P298971a\x1b]P3d79921\
+                 \x1b]P4458588\x1b]P5b16286\x1b]P6689d6a\x1b]P7a89984\
+                 \x1b]P8928374\x1b]P9fb4934\x1b]PAb8bb26\x1b]PBfabd2f\
+                 \x1b]PC83a598\x1b]PDd3869b\x1b]PE8ec07c\x1b]PFebdbb2"
+            }
+            ColorTheme::Srcery => {
+                "\x1b]P01c1b19\x1b]P1ef2f27\x1b]P2519f50\x1b]P3fbb829\
+                 \x1b]P42c78bf\x1b]P5e02c6d\x1b]P60aaeb3\x1b]P7baa67f\
+                 \x1b]P8918175\x1b]P9f75341\x1b]PA98bc37\x1b]PBfed06e\
+                 \x1b]PC68a8e4\x1b]PDff5c8f\x1b]PE2be4d0\x1b]PFfce8c3"
+            }
+            ColorTheme::Moonfly => {
+                "\x1b]P0080808\x1b]P1ff5454\x1b]P28cc85f\x1b]P3e3c78a\
+                 \x1b]P480a0ff\x1b]P5cf87e8\x1b]P679dac8\x1b]P7c6c6c6\
+                 \x1b]P8949494\x1b]P9ff5189\x1b]PA36c692\x1b]PBbfbf97\
+                 \x1b]PC74b2ff\x1b]PDae81ff\x1b]PE85dc85\x1b]PFe4e4e4"
+            }
+            ColorTheme::Panda => {
+                "\x1b]P0292a2b\x1b]P1ff2c6d\x1b]P219f9d8\x1b]P3ffb86c\
+                 \x1b]P445a9f9\x1b]P5ff75b5\x1b]P66fc1ff\x1b]P7e6e6e6\
+                 \x1b]P8676b79\x1b]P9ff4b82\x1b]PA6fe7d2\x1b]PBffcc95\
+                 \x1b]PC6fc1ff\x1b]PDff9ac1\x1b]PEb084eb\x1b]PFffffff"
+            }
+            ColorTheme::TokyoNight => {
+                "\x1b]P01a1b26\x1b]P1f7768e\x1b]P29ece6a\x1b]P3e0af68\
+                 \x1b]P47aa2f7\x1b]P5bb9af7\x1b]P67dcfff\x1b]P7a9b1d6\
+                 \x1b]P8414868\x1b]P9f7768e\x1b]PA9ece6a\x1b]PBe0af68\
+                 \x1b]PC7aa2f7\x1b]PDbb9af7\x1b]PE7dcfff\x1b]PFc0caf5"
+            }
+        }
+    }
+
+    fn apply_to_vt(&self) {
+        print!("{}", self.palette_osc());
+        stdout().flush().ok();
     }
 }
 
@@ -117,6 +240,7 @@ struct AppConfig {
     vibration_strength: u8,
     initial_screen: ScreenState,
     sleep_timeout_mins: u32,
+    theme: ColorTheme,
     tiles: [TileFunction; 6],
 }
 
@@ -153,11 +277,12 @@ impl AppConfig {
             vibration_strength: 100,
             initial_screen: ScreenState::Screensaver,
             sleep_timeout_mins: 5,
+            theme: ColorTheme::Gruvbox,
             tiles: [
                 TileFunction::Screensaver,
                 TileFunction::Calendar,
                 TileFunction::Settings,
-                TileFunction::Empty,
+                TileFunction::Timer,
                 TileFunction::Empty,
                 TileFunction::Empty,
             ],
@@ -196,6 +321,7 @@ impl AppConfig {
                                 };
                             }
                         }
+                        "theme" => cfg.theme = ColorTheme::from_str(v),
                         "tile_0" => cfg.tiles[0] = TileFunction::from_str(v),
                         "tile_1" => cfg.tiles[1] = TileFunction::from_str(v),
                         "tile_2" => cfg.tiles[2] = TileFunction::from_str(v),
@@ -214,11 +340,12 @@ impl AppConfig {
     fn save(&self) {
         let path = get_config_path();
         let content = format!(
-            "vibration_enabled={}\nvibration_strength={}\ninitial_screen={}\nsleep_timeout_mins={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
+            "vibration_enabled={}\nvibration_strength={}\ninitial_screen={}\nsleep_timeout_mins={}\ntheme={}\ntile_0={}\ntile_1={}\ntile_2={}\ntile_3={}\ntile_4={}\ntile_5={}\n",
             self.vibration_enabled,
             self.effective_vibration(),
             self.initial_screen.to_str(),
             self.sleep_timeout_mins,
+            self.theme.to_str(),
             self.tiles[0].to_str(),
             self.tiles[1].to_str(),
             self.tiles[2].to_str(),
@@ -723,6 +850,8 @@ fn spawn_input_listener(
     is_sleeping: Arc<AtomicBool>,
     last_activity: Arc<Mutex<std::time::Instant>>,
     calendar: Arc<Mutex<calendar::CalendarState>>,
+    timer: Arc<Mutex<timer::TimerState>>,
+    settings_scroll: Arc<AtomicUsize>,
 ) -> bool {
     let (initial_fds, initial_poll_fds) = open_input_devices();
 
@@ -779,7 +908,7 @@ fn spawn_input_listener(
                         }
                     }
                     let next_scr = nav_history.pop().unwrap_or(match cur_scr {
-                        ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
+                        ScreenState::Settings | ScreenState::Calendar | ScreenState::Timer => ScreenState::Menu,
                         ScreenState::Menu => ScreenState::Screensaver,
                         ScreenState::Screensaver => ScreenState::Screensaver,
                     });
@@ -817,7 +946,7 @@ fn spawn_input_listener(
                             match cur_scr {
                                 ScreenState::Screensaver => ScreenState::Menu,
                                 ScreenState::Menu => ScreenState::Screensaver,
-                                ScreenState::Settings | ScreenState::Calendar => ScreenState::Menu,
+                                ScreenState::Settings | ScreenState::Calendar | ScreenState::Timer => ScreenState::Menu,
                             }
                         }
                     } else {
@@ -1055,29 +1184,31 @@ fn spawn_input_listener(
                                     if ev.value == 1 || ev.value == 2 {
                                         let cur_scr = if let Ok(s) = screen.read() { *s } else { ScreenState::Screensaver };
                                         if cur_scr == ScreenState::Settings {
-                                            // In Settings screen: volume buttons toggle vibration ON/OFF
+                                            // In Settings screen: volume buttons scroll the screen
+                                            let global_v = if let Ok(c) = config.read() { c.vibration_strength } else { 35 };
+                                            let max_scroll = settings_max_scroll(get_term_size().1);
                                             if ev.code == 115 {
-                                                // Vol+: Turn ON
-                                                let new_v = if let Ok(mut c) = config.write() {
-                                                    c.vibration_enabled = true;
-                                                    c.vibration_strength = c.effective_vibration();
-                                                    c.save();
-                                                    c.vibration_strength
-                                                } else { 100 };
-                                                if new_v > 0 {
-                                                    if let Ok(mut v) = vib.lock() {
-                                                        v.test_pulse(new_v);
-                                                    }
+                                                // Vol+: Scroll Up
+                                                let cur_s = settings_scroll.load(Ordering::SeqCst);
+                                                let next_s = cur_s.saturating_sub(3);
+                                                if next_s != cur_s {
+                                                    settings_scroll.store(next_s, Ordering::SeqCst);
+                                                    changed = true;
                                                 }
-                                                changed = true;
+                                                if let Ok(mut v) = vib.lock() {
+                                                    v.pulse_scaled(14, 30, global_v);
+                                                }
                                             } else if ev.code == 114 {
-                                                // Vol-: Turn OFF
-                                                if let Ok(mut c) = config.write() {
-                                                    c.vibration_enabled = false;
-                                                    c.vibration_strength = 0;
-                                                    c.save();
+                                                // Vol-: Scroll Down
+                                                let cur_s = settings_scroll.load(Ordering::SeqCst);
+                                                let next_s = (cur_s + 3).min(max_scroll);
+                                                if next_s != cur_s {
+                                                    settings_scroll.store(next_s, Ordering::SeqCst);
+                                                    changed = true;
                                                 }
-                                                changed = true;
+                                                if let Ok(mut v) = vib.lock() {
+                                                    v.pulse_scaled(14, 30, global_v);
+                                                }
                                             }
                                         } else {
                                             // In Screensaver or Menu: volume buttons adjust backlight brightness
@@ -1182,10 +1313,10 @@ fn spawn_input_listener(
                                                     }
                                                     changed = true;
                                                 } else if cur_scr == ScreenState::Menu {
-                                                    // Menu screen tile taps
-                                                    let tile_idx = if cur_y <= 480 {
+                                                    // Menu screen tile taps (36px row height, 8-line cards)
+                                                    let tile_idx = if cur_y <= 450 {
                                                         if cur_x <= 360 { 0 } else { 1 }
-                                                    } else if cur_y <= 880 {
+                                                    } else if cur_y <= 774 {
                                                         if cur_x <= 360 { 2 } else { 3 }
                                                     } else {
                                                         if cur_x <= 360 { 4 } else { 5 }
@@ -1206,6 +1337,7 @@ fn spawn_input_listener(
                                                             changed = true;
                                                         }
                                                         TileFunction::Settings => {
+                                                            settings_scroll.store(0, Ordering::SeqCst);
                                                             nav_history.push(ScreenState::Menu);
                                                             prev_screen = ScreenState::Menu;
                                                             if let Ok(mut s) = screen.write() {
@@ -1221,14 +1353,24 @@ fn spawn_input_listener(
                                                             }
                                                             changed = true;
                                                         }
+                                                        TileFunction::Timer => {
+                                                            nav_history.push(ScreenState::Menu);
+                                                            prev_screen = ScreenState::Menu;
+                                                            if let Ok(mut s) = screen.write() {
+                                                                *s = ScreenState::Timer;
+                                                            }
+                                                            changed = true;
+                                                        }
                                                         TileFunction::Empty => {}
                                                     }
                                                     if let Ok(mut v) = vib.lock() {
                                                         v.pulse_scaled(26, 30, global_v);
                                                     }
-                                                } else if cur_scr == ScreenState::Settings {
-                                                    // Settings screen interaction (matches spaced 37-line layout on 720x1280)
-                                                    if cur_y >= 192 && cur_y <= 325 {
+                                                } else if cur_scr == ScreenState::Settings && cur_y >= 180 && cur_y < 1224 {
+                                                    // Settings screen interaction (scroll-adjusted against content_lines starting at y=180, 36px/row)
+                                                    let cur_scroll = settings_scroll.load(Ordering::SeqCst) as i32;
+                                                    let sy = (cur_y - 180) + cur_scroll * 36;
+                                                    if sy >= 20 && sy <= 190 {
                                                         // 1. Vibration control: Toggle ON/OFF
                                                         let was_or_is_enabled = if let Ok(mut c) = config.write() {
                                                             let prev = c.vibration_enabled;
@@ -1249,7 +1391,7 @@ fn spawn_input_listener(
                                                             }
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 325 && cur_y <= 490 {
+                                                    } else if sy > 190 && sy <= 370 {
                                                         // 2. Initial Screen: [ ◀ ] [ ● <Screen> ] [ ▶ ]
                                                         if let Ok(mut c) = config.write() {
                                                             let delta = if cur_x < 220 { -1 } else { 1 };
@@ -1260,16 +1402,16 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 490 && cur_y <= 655 {
+                                                    } else if sy > 370 && sy <= 555 {
                                                         // 3. Sleep Timeout: [ 1м ] [ 5м ] [ 10м ] [ 30м ] [ Выкл ]
                                                         if let Ok(mut c) = config.write() {
-                                                            if cur_x < 150 {
+                                                            if cur_x < 135 {
                                                                 c.sleep_timeout_mins = 1;
-                                                            } else if cur_x < 290 {
+                                                            } else if cur_x < 260 {
                                                                 c.sleep_timeout_mins = 5;
-                                                            } else if cur_x < 430 {
+                                                            } else if cur_x < 385 {
                                                                 c.sleep_timeout_mins = 10;
-                                                            } else if cur_x < 570 {
+                                                            } else if cur_x < 515 {
                                                                 c.sleep_timeout_mins = 30;
                                                             } else {
                                                                 c.sleep_timeout_mins = 0;
@@ -1280,11 +1422,11 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 655 && cur_y <= 1005 {
-                                                        // 4. Tile mapping (2x3 grid: rows 22..24, 25..27, 28..30)
-                                                        let slot_idx = if cur_y <= 800 {
+                                                    } else if sy > 555 && sy <= 950 {
+                                                        // 4. Tile mapping (2x3 grid: lines 17..19, 20..22, 23..25 -> y 612..720, 720..828, 828..936)
+                                                        let slot_idx = if sy <= 720 {
                                                             if cur_x < 360 { 0 } else { 1 }
-                                                        } else if cur_y <= 896 {
+                                                        } else if sy <= 828 {
                                                             if cur_x < 360 { 2 } else { 3 }
                                                         } else {
                                                             if cur_x < 360 { 4 } else { 5 }
@@ -1297,14 +1439,21 @@ fn spawn_input_listener(
                                                             v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
-                                                    } else if cur_y > 1005 && cur_y <= 1280 {
-                                                        // 5. [ ← Сохранить и в Меню ] button
-                                                        prev_screen = ScreenState::Settings;
-                                                        if let Ok(mut s) = screen.write() {
-                                                            *s = ScreenState::Menu;
+                                                    } else if sy > 950 && sy <= 1130 {
+                                                        // 5. Theme: [ ◀ ] [ ● <Theme> ] [ ▶ ]
+                                                        let new_theme = if let Ok(mut c) = config.write() {
+                                                            let delta = if cur_x < 220 { -1 } else { 1 };
+                                                            c.theme = c.theme.cycle(delta);
+                                                            c.save();
+                                                            Some(c.theme)
+                                                        } else {
+                                                            None
+                                                        };
+                                                        if let Some(t) = new_theme {
+                                                            t.apply_to_vt();
                                                         }
                                                         if let Ok(mut v) = vib.lock() {
-                                                            v.pulse_scaled(30, 35, global_v);
+                                                            v.pulse_scaled(26, 30, global_v);
                                                         }
                                                         changed = true;
                                                     }
@@ -1321,17 +1470,23 @@ fn spawn_input_listener(
                                                             }
                                                             changed = true;
                                                         }
-                                                        calendar::CalendarTouchOutcome::BackToMenu => {
-                                                            prev_screen = ScreenState::Calendar;
-                                                            if let Ok(mut s) = screen.write() {
-                                                                *s = ScreenState::Menu;
-                                                            }
+                                                        calendar::CalendarTouchOutcome::Stay => {}
+                                                    }
+                                                } else if cur_scr == ScreenState::Timer {
+                                                    let outcome = match (timer.lock(), calendar.lock()) {
+                                                        (Ok(mut t), Ok(mut cal)) => {
+                                                            timer::handle_timer_touch(cur_x, cur_y, &mut t, &mut cal)
+                                                        }
+                                                        _ => timer::TimerTouchOutcome::Stay,
+                                                    };
+                                                    match outcome {
+                                                        timer::TimerTouchOutcome::Changed => {
                                                             if let Ok(mut v) = vib.lock() {
-                                                                v.pulse_scaled(30, 35, global_v);
+                                                                v.pulse_scaled(26, 30, global_v);
                                                             }
                                                             changed = true;
                                                         }
-                                                        calendar::CalendarTouchOutcome::Stay => {}
+                                                        timer::TimerTouchOutcome::Stay => {}
                                                     }
                                                 }
                                             }
@@ -1574,7 +1729,7 @@ struct RawTerminal;
 impl RawTerminal {
     fn enter() -> Self {
         let _ = std::process::Command::new("/usr/sbin/setfont")
-            .args(["-C", "/dev/tty1", "zed-mono-32m"])
+            .args(["-C", "/dev/tty1", "zed-mono-36m-icons"])
             .status();
         unsafe {
             let mut termios: libc::termios = std::mem::zeroed();
@@ -1585,6 +1740,25 @@ impl RawTerminal {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
             }
         }
+        // Apply Gruvbox Dark 16-color palette on Linux VT
+        print!(
+            "\x1b]P0282828\
+             \x1b]P1cc241d\
+             \x1b]P298971a\
+             \x1b]P3d79921\
+             \x1b]P4458588\
+             \x1b]P5b16286\
+             \x1b]P6689d6a\
+             \x1b]P7a89984\
+             \x1b]P8928374\
+             \x1b]P9fb4934\
+             \x1b]PAb8bb26\
+             \x1b]PBfabd2f\
+             \x1b]PC83a598\
+             \x1b]PDd3869b\
+             \x1b]PE8ec07c\
+             \x1b]PFebdbb2"
+        );
         print!("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
         stdout().flush().ok();
         RawTerminal
@@ -1595,7 +1769,7 @@ impl Drop for RawTerminal {
     fn drop(&mut self) {
         exit_sleep_power_state();
         let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
-        print!("\x1b[?25h\x1b[?1049l\x1b[0m\r\n");
+        print!("\x1b]R\x1b[?25h\x1b[?1049l\x1b[0m\r\n");
         stdout().flush().ok();
         unsafe {
             let mut termios: libc::termios = std::mem::zeroed();
@@ -1871,7 +2045,7 @@ fn get_term_size() -> (usize, usize) {
         {
             (ws.ws_col as usize, ws.ws_row as usize)
         } else {
-            (45, 40)
+            (40, 35)
         }
     }
 }
@@ -1907,8 +2081,9 @@ fn render_screensaver(
     bat: &BatteryInfo,
     smoothed_current: f32,
     brightness_pct: u8,
-    has_input_permission: bool,
-    can_write_bl: bool,
+    _has_input_permission: bool,
+    _can_write_bl: bool,
+    today_tasks: &[calendar::CalendarEvent],
 ) -> String {
     let now = Local::now();
     let time_str = now.format("%H:%M").to_string();
@@ -1920,11 +2095,11 @@ fn render_screensaver(
     let (bat_color, icon) = if is_charging {
         ("\x1b[1;32m", "⚡") // Green charging
     } else if bat.capacity <= 15 {
-        ("\x1b[1;31m", "🪫") // Red critical
+        ("\x1b[1;31m", "") // Red critical
     } else if bat.capacity <= 30 {
-        ("\x1b[1;33m", "🔋") // Yellow low
+        ("\x1b[1;33m", "") // Yellow low
     } else {
-        ("\x1b[1;32m", "🔋") // Green normal
+        ("\x1b[1;32m", "") // Green normal
     };
 
     let bar_width = cols.saturating_sub(10).clamp(16, 34);
@@ -1935,7 +2110,66 @@ fn render_screensaver(
     let mut buf = String::with_capacity(4096);
     buf.push_str("\x1b[H"); // Cursor home
 
-    let fixed_lines = 19;
+    let now_mins = (now.hour() * 60 + now.minute()) as i32;
+    let mut task_lines: Vec<String> = Vec::new();
+    if today_tasks.is_empty() {
+        task_lines.push(" \x1b[37m —\x1b[0m".to_string());
+    } else {
+        task_lines.push(" \x1b[1;36m\x1b[0m".to_string());
+        let max_show = 4usize;
+        for ev in today_tasks.iter().take(max_show) {
+            let ev_mins = (ev.hour as i32) * 60 + (ev.minute as i32);
+            let diff = ev_mins - now_mins;
+            let rel_tag = if ev.done {
+                String::new()
+            } else if diff == 0 {
+                " (сейчас)".to_string()
+            } else if diff > 0 {
+                if diff < 60 {
+                    format!(" ({}м)", diff)
+                } else {
+                    format!(" ({}ч)", diff / 60)
+                }
+            } else if -diff < 60 {
+                format!(" (-{}м)", -diff)
+            } else {
+                format!(" (-{}ч)", -diff / 60)
+            };
+
+            let (t_color, t_icon) = if ev.done {
+                ("\x1b[37m", "✓")
+            } else if ev.recur == calendar::Recurrence::Yearly {
+                ("\x1b[1;35m", "★")
+            } else if diff <= 0 {
+                ("\x1b[1;31m", "!")
+            } else if diff <= 60 {
+                ("\x1b[1;33m", "•")
+            } else {
+                ("\x1b[1;32m", "•")
+            };
+
+            let rel_len = rel_tag.chars().count();
+            let max_title = cols.saturating_sub(9 + rel_len + 1);
+            let title_chars = ev.title.chars().count();
+            let title_fit: String = if title_chars > max_title && max_title > 1 {
+                let mut s: String = ev.title.chars().take(max_title - 1).collect();
+                s.push('…');
+                s
+            } else {
+                ev.title.chars().take(max_title).collect()
+            };
+
+            task_lines.push(format!(
+                " {}{} {:02}:{:02} {}\x1b[37m{}\x1b[0m",
+                t_color, t_icon, ev.hour, ev.minute, title_fit, rel_tag
+            ));
+        }
+        if today_tasks.len() > max_show {
+            task_lines.push(format!("   \x1b[37m+{}\x1b[0m", today_tasks.len() - max_show));
+        }
+    }
+
+    let fixed_lines = 18 + task_lines.len() + 1;
     let extra_lines = rows.saturating_sub(fixed_lines);
 
     let pad_top = (extra_lines * 3) / 10;
@@ -1982,10 +2216,10 @@ fn render_screensaver(
         "Разрядка"
     };
 
-    let bat_text = format!("{} Батарея: {}% [{}]", icon, bat.capacity, status_text);
+    let bat_text = format!("{} {}% • {}", icon, bat.capacity, status_text);
     let bat_vis_len = bat_text.chars().count();
     let centered_bat = center_text(
-        &format!("{} Батарея: {}{}% \x1b[1;37m[{}]\x1b[0m", icon, bat_color, bat.capacity, status_text),
+        &format!("{} {}{}% \x1b[37m• {}\x1b[0m", icon, bat_color, bat.capacity, status_text),
         bat_vis_len,
         cols,
     );
@@ -2003,12 +2237,12 @@ fn render_screensaver(
     if let (Some(v), Some(t)) = (bat.voltage_v, bat.temp_c) {
         let current_ma = smoothed_current / 1000.0;
         let vt_str = if is_charging {
-            format!("Ток зарядки: +{:.0}мА  •  {:.2}V  •  {:.1}°C", current_ma, v, t)
+            format!("+{:.0}мА • {:.2}V • {:.1}°C", current_ma, v, t)
         } else {
-            format!("Расход тока: {:.0}мА  •  {:.2}V  •  {:.1}°C", current_ma, v, t)
+            format!("-{:.0}мА • {:.2}V • {:.1}°C", current_ma.abs(), v, t)
         };
         let centered_vt = center_text(&vt_str, vt_str.chars().count(), cols);
-        let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_vt);
+        let _ = writeln!(buf, "\x1b[37m{}\x1b[0m\x1b[K\r", centered_vt);
     } else {
         let _ = writeln!(buf, "\x1b[K\r");
     }
@@ -2016,16 +2250,10 @@ fn render_screensaver(
     // Brightness Section
     let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
 
-    let perm_hint = if !has_input_permission || !can_write_bl {
-        " (Vol [+][-])"
-    } else {
-        " [Громкость +/-]"
-    };
-
-    let bright_text = format!("☀️ Яркость: {}%{}", brightness_pct, perm_hint);
+    let bright_text = format!("☀ {}%", brightness_pct);
     let bright_vis_len = bright_text.chars().count();
     let centered_bright = center_text(
-        &format!("☀️ Яркость: \x1b[1;33m{}%\x1b[0m\x1b[2;37m{}\x1b[0m", brightness_pct, perm_hint),
+        &format!("☀ \x1b[1;33m{}%\x1b[0m", brightness_pct),
         bright_vis_len,
         cols,
     );
@@ -2041,15 +2269,18 @@ fn render_screensaver(
 
     let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
 
+    // Today's scheduled tasks (sorted by proximity)
+    for tl in &task_lines {
+        let _ = writeln!(buf, "{}\x1b[K\r", tl);
+    }
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin);
+
     // Pad above footer
     for _ in 0..pad_bot {
         let _ = writeln!(buf, "\x1b[K\r");
     }
 
     // Footer
-    let hint = "[ Сенсорная кнопка Меню | 'q' - выход ]";
-    let centered_hint = center_text(hint, hint.chars().count(), cols);
-    let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_hint);
     let _ = write!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h);
 
     buf
@@ -2066,21 +2297,20 @@ fn make_card_lines(
     status: &str,
     border_color: &str,
     title_color: &str,
-) -> [String; 9] {
+) -> [String; 8] {
     let mut lines = [
-        String::new(), String::new(), String::new(),
-        String::new(), String::new(), String::new(),
-        String::new(), String::new(), String::new(),
+        String::new(), String::new(), String::new(), String::new(),
+        String::new(), String::new(), String::new(), String::new(),
     ];
 
-    // Top border
-    lines[0] = format!("{}┌──────────────────┐\x1b[0m", border_color);
+    // Top border (18 chars wide: ┌ + 16×─ + ┐)
+    lines[0] = format!("{}┌────────────────┐\x1b[0m", border_color);
 
     // Title row
     let t_vis = title.chars().count();
     let tag_vis = tag.chars().count();
     let title_line = if tag.is_empty() {
-        let sp = 18usize.saturating_sub(1 + t_vis);
+        let sp = 16usize.saturating_sub(1 + t_vis);
         format!(
             "{}│\x1b[0m {}{}{}{}│\x1b[0m",
             border_color,
@@ -2090,7 +2320,7 @@ fn make_card_lines(
             border_color
         )
     } else {
-        let sp = 18usize.saturating_sub(2 + t_vis + tag_vis);
+        let sp = 16usize.saturating_sub(2 + t_vis + tag_vis);
         format!(
             "{}│\x1b[0m {}{}{}\x1b[1;33m{}\x1b[0m {}│\x1b[0m",
             border_color,
@@ -2105,8 +2335,8 @@ fn make_card_lines(
 
     let centered = |text: &str, color: &str| -> String {
         let vis = text.chars().count();
-        let pad = 18usize.saturating_sub(vis) / 2;
-        let rpad = 18usize.saturating_sub(vis + pad);
+        let pad = 16usize.saturating_sub(vis) / 2;
+        let rpad = 16usize.saturating_sub(vis + pad);
         format!(
             "{}│\x1b[0m{}{}{}{}{}│\x1b[0m",
             border_color,
@@ -2121,31 +2351,34 @@ fn make_card_lines(
     lines[2] = centered("", "");
     lines[3] = centered(icon, "\x1b[1;33m");
     lines[4] = centered(subtitle, "\x1b[1;37m");
-    lines[5] = centered("", "");
-    lines[6] = centered(status, "\x1b[1;32m");
-    lines[7] = centered("", "");
-    lines[8] = format!("{}└──────────────────┘\x1b[0m", border_color);
+    lines[5] = centered(status, "\x1b[1;32m");
+    lines[6] = centered("", "");
+    lines[7] = format!("{}└────────────────┘\x1b[0m", border_color);
 
     lines
 }
 
-fn card_for_function(func: TileFunction) -> [String; 9] {
+fn card_for_function(func: TileFunction) -> [String; 8] {
     match func {
         TileFunction::Screensaver => make_card_lines(
-            "заставка", "□", "", "ЭКРАН", "[Активно]",
+            "заставка", "", "□", "ЭКРАН", "[Активно]",
             "\x1b[1;36m", "\x1b[1;37m",
         ),
         TileFunction::Calendar => make_card_lines(
-            "календарь", "", "", "СКОРО", "",
+            "календарь", "", "[  ]", "ЗАДАЧИ", "",
             "\x1b[1;34m", "\x1b[1;37m",
         ),
+        TileFunction::Timer => make_card_lines(
+            "таймер", "", "[ ⏱ ]", "УЧЁТ", "",
+            "\x1b[1;32m", "\x1b[1;37m",
+        ),
         TileFunction::Settings => make_card_lines(
-            "настройки", "⚙", "[ ⚙ ]", "СИСТЕМА", "",
+            "настройки", "", "[ ⚙ ]", "СИСТЕМА", "",
             "\x1b[1;33m", "\x1b[1;37m",
         ),
         TileFunction::Empty => make_card_lines(
             "пусто", "", "", "-", "",
-            "\x1b[2;37m", "\x1b[2;37m",
+            "\x1b[37m", "\x1b[37m",
         ),
     }
 }
@@ -2165,11 +2398,11 @@ fn render_menu(
     let (bat_color, icon) = if is_charging {
         ("\x1b[1;32m", "⚡")
     } else if bat.capacity <= 15 {
-        ("\x1b[1;31m", "🪫")
+        ("\x1b[1;31m", "")
     } else if bat.capacity <= 30 {
-        ("\x1b[1;33m", "🔋")
+        ("\x1b[1;33m", "")
     } else {
-        ("\x1b[1;32m", "🔋")
+        ("\x1b[1;32m", "")
     };
 
     let mut buf = String::with_capacity(4096);
@@ -2202,38 +2435,34 @@ fn render_menu(
 
     let _ = writeln!(buf, "\x1b[K\r"); // Blank line 4
 
-    // Row 1 of cards (lines 5..13)
-    for i in 0..9 {
-        let _ = writeln!(buf, " {}   {}\x1b[K\r", c0[i], c1[i]);
+    // Row 1 of cards (lines 4..11)
+    for i in 0..8 {
+        let _ = writeln!(buf, " {}  {}\x1b[K\r", c0[i], c1[i]);
     }
-    let _ = writeln!(buf, "\x1b[K\r"); // Gap line 14
+    let _ = writeln!(buf, "\x1b[K\r"); // Gap line 12
 
-    // Row 2 of cards (lines 15..23)
-    for i in 0..9 {
-        let _ = writeln!(buf, " {}   {}\x1b[K\r", c2[i], c3[i]);
+    // Row 2 of cards (lines 13..20)
+    for i in 0..8 {
+        let _ = writeln!(buf, " {}  {}\x1b[K\r", c2[i], c3[i]);
     }
-    let _ = writeln!(buf, "\x1b[K\r"); // Gap line 24
+    let _ = writeln!(buf, "\x1b[K\r"); // Gap line 21
 
-    // Row 3 of cards (lines 25..33)
-    for i in 0..9 {
-        let _ = writeln!(buf, " {}   {}\x1b[K\r", c4[i], c5[i]);
+    // Row 3 of cards (lines 22..29)
+    for i in 0..8 {
+        let _ = writeln!(buf, " {}  {}\x1b[K\r", c4[i], c5[i]);
     }
-    let _ = writeln!(buf, "\x1b[K\r"); // Blank line 34
+    let _ = writeln!(buf, "\x1b[K\r"); // Blank line 30
 
     // 3. Footer Section (Battery Progress Bar as drawn)
-    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin); // Line 35
+    let _ = writeln!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_thin); // Line 31
 
-    let bar_width = cols.saturating_sub(14).clamp(16, 28);
+    let bar_width = cols.saturating_sub(14).clamp(16, 26);
     let bar = render_progress_bar(bat.capacity, bar_width);
     let bar_display = format!("[{}]", bar);
     let centered_bar = center_text(&format!("{}[{}]\x1b[0m", bat_color, bar), bar_display.chars().count(), cols);
-    let _ = writeln!(buf, "{}\x1b[K\r", centered_bar); // Line 36
+    let _ = writeln!(buf, "{}\x1b[K\r", centered_bar); // Line 32
 
-    let hint = "[ Сенсорная кнопка Меню | Тап по плитке ]";
-    let centered_hint = center_text(hint, hint.chars().count(), cols);
-    let _ = writeln!(buf, "\x1b[2;37m{}\x1b[0m\x1b[K\r", centered_hint); // Line 37
-
-    let _ = write!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h); // Line 38 (NO NEWLINE on last row!)
+    let _ = write!(buf, "\x1b[1;36m{}\x1b[0m\x1b[K\r", border_h); // Line 33 (NO NEWLINE on last row!)
 
     buf
 }
@@ -2241,12 +2470,23 @@ fn render_menu(
 // =========================================================================
 // SETTINGS VIEW (Interactive configuration: Haptics, Startup, Tile Mapping)
 // =========================================================================
+fn settings_total_content_lines() -> usize {
+    // 27 lines up to end of tiles + 5 lines (theme section) + spacer + header + 2 lines per app + trailing spacer
+    32 + 1 + (ScreenState::ALL.len() * 2) + 1
+}
+
+fn settings_max_scroll(rows: usize) -> usize {
+    let visible_rows = rows.saturating_sub(6).max(10);
+    settings_total_content_lines().saturating_sub(visible_rows)
+}
+
 fn render_settings(
     cols: usize,
-    _rows: usize,
+    rows: usize,
     bat: &BatteryInfo,
     smoothed_current: f32,
     cfg: &AppConfig,
+    scroll: usize,
 ) -> String {
     let now = Local::now();
     let time_short = now.format("%H:%M").to_string();
@@ -2256,11 +2496,11 @@ fn render_settings(
     let (bat_color, icon) = if is_charging {
         ("\x1b[1;32m", "⚡")
     } else if bat.capacity <= 15 {
-        ("\x1b[1;31m", "🪫")
+        ("\x1b[1;31m", "")
     } else if bat.capacity <= 30 {
-        ("\x1b[1;33m", "🔋")
+        ("\x1b[1;33m", "")
     } else {
-        ("\x1b[1;32m", "🔋")
+        ("\x1b[1;32m", "")
     };
 
     let mut buf = String::with_capacity(4096);
@@ -2269,38 +2509,36 @@ fn render_settings(
     let border_h = "═".repeat(cols);
     let border_thin = "─".repeat(cols);
 
-    // Line 1: Header top border
+    // Fixed Header (5 lines: rows 0..4, y = 0..160)
     let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
-
-    // Line 2: Status bar (Time + Battery)
     let left_header = format!(" \x1b[1;37m{}\x1b[0m  \x1b[1;33m{}\x1b[0m", time_short, compact_time_left);
     let right_header = format!("{}{}% {}\x1b[0m ", bat_color, bat.capacity, icon);
     let left_vis = strip_ansi_len(&left_header);
     let right_vis = strip_ansi_len(&right_header) + 2;
     let spaces = cols.saturating_sub(left_vis + right_vis);
     let _ = writeln!(buf, "{}{}{}\x1b[K\r", left_header, " ".repeat(spaces), right_header);
-
-    // Line 3: Separator
     let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_thin);
-
-    // Line 4: Title
-    let title = "⚙  НАСТРОЙКИ СИСТЕМЫ";
+    let title = "⚙  НАСТРОЙКИ";
     let title_centered = center_text(&format!("\x1b[1;33m{}\x1b[0m", title), title.chars().count(), cols);
     let _ = writeln!(buf, "{}\x1b[K\r", title_centered);
-
-    // Line 5: Thick separator + Line 6: blank spacer
     let _ = writeln!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
-    let _ = writeln!(buf, "\x1b[K\r");
 
-    // Helper for 2-column 3-line boxed toggle buttons (each 20 chars wide)
+    // Build scrollable content lines
+    let mut lines: Vec<String> = Vec::with_capacity(48);
+    let pair_w: usize = if cols < 44 { 16 } else { 18 };
+    let pair_gap = if cols < 44 { " " } else { "   " };
+
+    // Line 0: blank spacer
+    lines.push(String::new());
+
     let make_pair_box = |active: bool, color_on: &str, label: &str| -> (String, String, String) {
-        let color = if active { color_on } else { "\x1b[2;37m" };
+        let color = if active { color_on } else { "\x1b[37m" };
         let marker = if active { "●" } else { "○" };
         let text = format!("{} {}", marker, label);
         let vis = text.chars().count();
-        let left_pad = 18usize.saturating_sub(vis) / 2;
-        let right_pad = 18usize.saturating_sub(vis + left_pad);
-        let top = format!("{}┌──────────────────┐\x1b[0m", color);
+        let left_pad = pair_w.saturating_sub(vis) / 2;
+        let right_pad = pair_w.saturating_sub(vis + left_pad);
+        let top = format!("{}┌{}┐\x1b[0m", color, "─".repeat(pair_w));
         let mid = format!(
             "{}│{}{}{}{}│\x1b[0m",
             color,
@@ -2309,46 +2547,43 @@ fn render_settings(
             " ".repeat(right_pad),
             color
         );
-        let bot = format!("{}└──────────────────┘\x1b[0m", color);
+        let bot = format!("{}└{}┘\x1b[0m", color, "─".repeat(pair_w));
         (top, mid, bot)
     };
 
-    // Line 6: Section 1 Header
-    let _ = writeln!(buf, " \x1b[1;36m▶ 1. ВИБРООТКЛИК:\x1b[0m\x1b[K\r");
-
-    // Lines 7..9: Boxed ON / OFF buttons
+    // Lines 1..4: Section 1 (Vibration)
+    lines.push(" \x1b[1;36m▶ 1. ВИБРО:\x1b[0m".to_string());
     let (v_on_t, v_on_m, v_on_b) = make_pair_box(cfg.vibration_enabled, "\x1b[1;32m", "ВКЛ");
     let (v_off_t, v_off_m, v_off_b) = make_pair_box(!cfg.vibration_enabled, "\x1b[1;31m", "ВЫКЛ");
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", v_on_t, v_off_t);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", v_on_m, v_off_m);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", v_on_b, v_off_b);
-    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
+    lines.push(format!(" {}{}{}", v_on_t, pair_gap, v_off_t));
+    lines.push(format!(" {}{}{}", v_on_m, pair_gap, v_off_m));
+    lines.push(format!(" {}{}{}", v_on_b, pair_gap, v_off_b));
 
-    // Section 2 Header
-    let _ = writeln!(buf, " \x1b[1;36m▶ 2. СТАРТОВЫЙ ЭКРАН:\x1b[0m\x1b[K\r");
+    // Line 5: spacer
+    lines.push(String::new());
 
-    // Boxed Initial Screen selector: [ ◀ ]  [ ● <Label> ]  [ ▶ ] (works for any number of screens)
+    // Lines 6..9: Section 2 (Initial Screen, fits 40 cols: 1+7+1+22+1+7 = 39)
+    lines.push(" \x1b[1;36m▶ 2. СТАРТ:\x1b[0m".to_string());
     let scr_txt = format!("● {}", cfg.initial_screen.label());
     let scr_vis = scr_txt.chars().count();
-    let scr_lpad = 23usize.saturating_sub(scr_vis) / 2;
-    let scr_rpad = 23usize.saturating_sub(scr_vis + scr_lpad);
-    let _ = writeln!(buf, " \x1b[1;33m┌─────┐\x1b[0m \x1b[1;32m┌───────────────────────┐\x1b[0m \x1b[1;33m┌─────┐\x1b[0m\x1b[K\r");
-    let _ = writeln!(
-        buf,
-        " \x1b[1;33m│  ◀  │\x1b[0m \x1b[1;32m│{}{}{}│\x1b[0m \x1b[1;33m│  ▶  │\x1b[0m\x1b[K\r",
+    let scr_lpad = 20usize.saturating_sub(scr_vis) / 2;
+    let scr_rpad = 20usize.saturating_sub(scr_vis + scr_lpad);
+    lines.push(" \x1b[1;33m┌─────┐\x1b[0m \x1b[1;32m┌────────────────────┐\x1b[0m \x1b[1;33m┌─────┐\x1b[0m".to_string());
+    lines.push(format!(
+        " \x1b[1;33m│  ◀  │\x1b[0m \x1b[1;32m│{}{}{}│\x1b[0m \x1b[1;33m│  ▶  │\x1b[0m",
         " ".repeat(scr_lpad),
         scr_txt,
         " ".repeat(scr_rpad)
-    );
-    let _ = writeln!(buf, " \x1b[1;33m└─────┘\x1b[0m \x1b[1;32m└───────────────────────┘\x1b[0m \x1b[1;33m└─────┘\x1b[0m\x1b[K\r");
-    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
+    ));
+    lines.push(" \x1b[1;33m└─────┘\x1b[0m \x1b[1;32m└────────────────────┘\x1b[0m \x1b[1;33m└─────┘\x1b[0m".to_string());
 
-    // Section 3 Header (Sleep Timeout)
-    let _ = writeln!(buf, " \x1b[1;36m▶ 3. АВТОСОН (ТАЙМАУТ):\x1b[0m\x1b[K\r");
+    // Line 10: spacer
+    lines.push(String::new());
 
-    // Lines 15..17: Boxed 5-way timeout selector (1м, 5м, 10м, 30м, Выкл)
+    // Lines 11..14: Section 3 (Sleep Timeout, fits 40 cols: 1+6*4+7+4 = 36)
+    lines.push(" \x1b[1;36m▶ 3. СОН:\x1b[0m".to_string());
     let make_timeout_box = |active: bool, label: &str, inner_w: usize| -> (String, String, String) {
-        let color = if active { "\x1b[1;32m" } else { "\x1b[2;37m" };
+        let color = if active { "\x1b[1;32m" } else { "\x1b[37m" };
         let marker = if active { "●" } else { " " };
         let text = format!("{}{}", marker, label);
         let vis = text.chars().count();
@@ -2358,36 +2593,37 @@ fn render_settings(
         let bot = format!("{}└{}┘\x1b[0m", color, "─".repeat(inner_w));
         (top, mid, bot)
     };
-    let (t1_t, t1_m, t1_b) = make_timeout_box(cfg.sleep_timeout_mins == 1, "1м", 5);
-    let (t5_t, t5_m, t5_b) = make_timeout_box(cfg.sleep_timeout_mins == 5, "5м", 5);
-    let (t10_t, t10_m, t10_b) = make_timeout_box(cfg.sleep_timeout_mins == 10, "10м", 5);
-    let (t30_t, t30_m, t30_b) = make_timeout_box(cfg.sleep_timeout_mins == 30, "30м", 5);
-    let (tn_t, tn_m, tn_b) = make_timeout_box(cfg.sleep_timeout_mins == 0, "Выкл", 6);
-    let _ = writeln!(buf, "  {} {} {} {} {}\x1b[K\r", t1_t, t5_t, t10_t, t30_t, tn_t);
-    let _ = writeln!(buf, "  {} {} {} {} {}\x1b[K\r", t1_m, t5_m, t10_m, t30_m, tn_m);
-    let _ = writeln!(buf, "  {} {} {} {} {}\x1b[K\r", t1_b, t5_b, t10_b, t30_b, tn_b);
-    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
+    let (t1_t, t1_m, t1_b) = make_timeout_box(cfg.sleep_timeout_mins == 1, "1м", 4);
+    let (t5_t, t5_m, t5_b) = make_timeout_box(cfg.sleep_timeout_mins == 5, "5м", 4);
+    let (t10_t, t10_m, t10_b) = make_timeout_box(cfg.sleep_timeout_mins == 10, "10м", 4);
+    let (t30_t, t30_m, t30_b) = make_timeout_box(cfg.sleep_timeout_mins == 30, "30м", 4);
+    let (tn_t, tn_m, tn_b) = make_timeout_box(cfg.sleep_timeout_mins == 0, "Выкл", 5);
+    lines.push(format!(" {} {} {} {} {}", t1_t, t5_t, t10_t, t30_t, tn_t));
+    lines.push(format!(" {} {} {} {} {}", t1_m, t5_m, t10_m, t30_m, tn_m));
+    lines.push(format!(" {} {} {} {} {}", t1_b, t5_b, t10_b, t30_b, tn_b));
 
-    // Section 4 Header
-    let _ = writeln!(buf, " \x1b[1;36m▶ 4. ПЛИТКИ МЕНЮ (тап меняет):\x1b[0m\x1b[K\r");
+    // Line 15: spacer
+    lines.push(String::new());
 
-    // Tiles display helper: 20 chars wide box
+    // Lines 16..25: Section 4 (Tiles)
+    lines.push(" \x1b[1;36m▶ 4. ПЛИТКИ:\x1b[0m".to_string());
     let make_tile_btn = |num: usize, func: TileFunction| -> (String, String, String) {
         let color = match func {
             TileFunction::Screensaver => "\x1b[1;36m",
             TileFunction::Calendar => "\x1b[1;34m",
+            TileFunction::Timer => "\x1b[1;32m",
             TileFunction::Settings => "\x1b[1;33m",
-            TileFunction::Empty => "\x1b[2;37m",
+            TileFunction::Empty => "\x1b[37m",
         };
-        let top = format!("{}┌──────────────────┐\x1b[0m", color);
+        let top = format!("{}┌{}┐\x1b[0m", color, "─".repeat(pair_w));
         let name = func.label();
         let name_vis = name.chars().count();
-        let pad = 12usize.saturating_sub(name_vis);
+        let inner_txt_w = pair_w.saturating_sub(4);
+        let pad = inner_txt_w.saturating_sub(name_vis);
         let mid = format!("{}│\x1b[0m \x1b[1;37m{}. {}{}\x1b[0m{}│\x1b[0m", color, num, name, " ".repeat(pad), color);
-        let bot = format!("{}└──────────────────┘\x1b[0m", color);
+        let bot = format!("{}└{}┘\x1b[0m", color, "─".repeat(pair_w));
         (top, mid, bot)
     };
-
     let (t0_top, t0_mid, t0_bot) = make_tile_btn(1, cfg.tiles[0]);
     let (t1_top, t1_mid, t1_bot) = make_tile_btn(2, cfg.tiles[1]);
     let (t2_top, t2_mid, t2_bot) = make_tile_btn(3, cfg.tiles[2]);
@@ -2395,32 +2631,58 @@ fn render_settings(
     let (t4_top, t4_mid, t4_bot) = make_tile_btn(5, cfg.tiles[4]);
     let (t5_top, t5_mid, t5_bot) = make_tile_btn(6, cfg.tiles[5]);
 
-    // Row 1 of tiles
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_top, t1_top);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_mid, t1_mid);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t0_bot, t1_bot);
+    lines.push(format!(" {}{}{}", t0_top, pair_gap, t1_top));
+    lines.push(format!(" {}{}{}", t0_mid, pair_gap, t1_mid));
+    lines.push(format!(" {}{}{}", t0_bot, pair_gap, t1_bot));
+    lines.push(format!(" {}{}{}", t2_top, pair_gap, t3_top));
+    lines.push(format!(" {}{}{}", t2_mid, pair_gap, t3_mid));
+    lines.push(format!(" {}{}{}", t2_bot, pair_gap, t3_bot));
+    lines.push(format!(" {}{}{}", t4_top, pair_gap, t5_top));
+    lines.push(format!(" {}{}{}", t4_mid, pair_gap, t5_mid));
+    lines.push(format!(" {}{}{}", t4_bot, pair_gap, t5_bot));
 
-    // Row 2 of tiles
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_top, t3_top);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_mid, t3_mid);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t2_bot, t3_bot);
+    // Line 26: spacer
+    lines.push(String::new());
 
-    // Row 3 of tiles
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_top, t5_top);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_mid, t5_mid);
-    let _ = writeln!(buf, " {}   {}\x1b[K\r", t4_bot, t5_bot);
-    let _ = writeln!(buf, "\x1b[K\r"); // Spacer
+    // Lines 27..30: Section 5 (Theme selector)
+    lines.push(" \x1b[1;36m▶ 5. ТЕМА:\x1b[0m".to_string());
+    let th_txt = format!("● {}", cfg.theme.label());
+    let th_vis = th_txt.chars().count();
+    let th_lpad = 20usize.saturating_sub(th_vis) / 2;
+    let th_rpad = 20usize.saturating_sub(th_vis + th_lpad);
+    lines.push(" \x1b[1;33m┌─────┐\x1b[0m \x1b[1;32m┌────────────────────┐\x1b[0m \x1b[1;33m┌─────┐\x1b[0m".to_string());
+    lines.push(format!(
+        " \x1b[1;33m│  ◀  │\x1b[0m \x1b[1;32m│{}{}{}│\x1b[0m \x1b[1;33m│  ▶  │\x1b[0m",
+        " ".repeat(th_lpad),
+        th_txt,
+        " ".repeat(th_rpad)
+    ));
+    lines.push(" \x1b[1;33m└─────┘\x1b[0m \x1b[1;32m└────────────────────┘\x1b[0m \x1b[1;33m└─────┘\x1b[0m".to_string());
 
-    // Back button
-    let back_top = " \x1b[1;32m┌─────────────────────────────────────────┐\x1b[0m";
-    let back_mid = " \x1b[1;32m│         [ ← Сохранить и в Меню ]        │\x1b[0m";
-    let back_bot = " \x1b[1;32m└─────────────────────────────────────────┘\x1b[0m";
-    let _ = writeln!(buf, "{}\x1b[K\r", back_top);
-    let _ = writeln!(buf, "{}\x1b[K\r", back_mid);
-    let _ = writeln!(buf, "{}\x1b[K\r", back_bot);
+    // Line 31: spacer
+    lines.push(String::new());
 
-    // Spacer
-    let _ = writeln!(buf, "\x1b[K\r");
+    // Section 6: All Apps & Descriptions
+    lines.push(" \x1b[1;36m▶ 6. ЭКРАНЫ:\x1b[0m".to_string());
+    for app in ScreenState::ALL {
+        lines.push(format!("   \x1b[1;37m• {}\x1b[0m", app.label()));
+        lines.push(format!("     \x1b[37m{}\x1b[0m", app.description()));
+    }
+
+    // Trailing spacer
+    lines.push(String::new());
+
+    let visible_rows = rows.saturating_sub(6).max(10);
+    let max_scroll = lines.len().saturating_sub(visible_rows);
+    let eff_scroll = scroll.min(max_scroll);
+
+    for i in 0..visible_rows {
+        if let Some(l) = lines.get(eff_scroll + i) {
+            let _ = writeln!(buf, "{}\x1b[K\r", l);
+        } else {
+            let _ = writeln!(buf, "\x1b[K\r");
+        }
+    }
 
     // Bottom border (NO NEWLINE!)
     let _ = write!(buf, "\x1b[1;33m{}\x1b[0m\x1b[K\r", border_h);
@@ -2435,7 +2697,9 @@ fn main() {
     let _raw = RawTerminal::enter();
     apply_cpu_optimizations();
 
-    let config = Arc::new(RwLock::new(AppConfig::load()));
+    let loaded_config = AppConfig::load();
+    loaded_config.theme.apply_to_vt();
+    let config = Arc::new(RwLock::new(loaded_config));
     let initial_screen = if let Ok(cfg) = config.read() {
         cfg.initial_screen
     } else {
@@ -2449,6 +2713,8 @@ fn main() {
     let is_sleeping = Arc::new(AtomicBool::new(false));
     let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
     let calendar = Arc::new(Mutex::new(calendar::CalendarState::load()));
+    let timer_state = Arc::new(Mutex::new(timer::TimerState::new()));
+    let settings_scroll = Arc::new(AtomicUsize::new(0));
 
     let has_input_permission = spawn_input_listener(
         Arc::clone(&backlight),
@@ -2459,6 +2725,8 @@ fn main() {
         Arc::clone(&is_sleeping),
         Arc::clone(&last_activity),
         Arc::clone(&calendar),
+        Arc::clone(&timer_state),
+        Arc::clone(&settings_scroll),
     );
 
     let bat_path = resolve_battery_path();
@@ -2562,7 +2830,12 @@ fn main() {
         }
 
         match check_stdin_keys(&screen_state, &vibrator, &wakeup, &config, &backlight, &is_sleeping, &last_activity) {
-            StdinAction::Exit => break,
+            StdinAction::Exit => {
+                if let (Ok(mut t), Ok(mut cal)) = (timer_state.lock(), calendar.lock()) {
+                    t.stop_and_save(&mut cal);
+                }
+                break;
+            }
             StdinAction::Redraw => {}
             StdinAction::Continue => {}
         }
@@ -2601,15 +2874,23 @@ fn main() {
         }
 
         let frame_buffer = match current_scr {
-            ScreenState::Screensaver => render_screensaver(
-                cols,
-                rows,
-                &bat,
-                smoothed_current,
-                brightness_pct,
-                has_input_permission,
-                can_write_bl,
-            ),
+            ScreenState::Screensaver => {
+                let today_tasks: Vec<calendar::CalendarEvent> = if let Ok(cal) = calendar.lock() {
+                    cal.today_tasks_by_proximity(Local::now()).into_iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                render_screensaver(
+                    cols,
+                    rows,
+                    &bat,
+                    smoothed_current,
+                    brightness_pct,
+                    has_input_permission,
+                    can_write_bl,
+                    &today_tasks,
+                )
+            }
             ScreenState::Menu => {
                 let cfg = if let Ok(c) = config.read() {
                     c.clone()
@@ -2636,6 +2917,7 @@ fn main() {
                     &bat,
                     smoothed_current,
                     &cfg,
+                    settings_scroll.load(Ordering::SeqCst),
                 )
             }
             ScreenState::Calendar => {
@@ -2643,6 +2925,14 @@ fn main() {
                     calendar::render_calendar(cols, rows, &bat, smoothed_current, &cal)
                 } else {
                     String::new()
+                }
+            }
+            ScreenState::Timer => {
+                match (timer_state.lock(), calendar.lock()) {
+                    (Ok(t), Ok(cal)) => {
+                        timer::render_timer(cols, rows, &bat, smoothed_current, &t, &cal)
+                    }
+                    _ => String::new(),
                 }
             }
         };
