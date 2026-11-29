@@ -534,6 +534,16 @@ fn apply_cpu_optimizations() {
     // 4. Ensure CPU governor is schedutil and full speed in active mode:
     let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
     let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
+
+    // 5. Enable runtime PM autosuspend on I2C buses/devices so QUP clocks gate when idle:
+    if let Ok(entries) = fs::read_dir("/sys/bus/i2c/devices") {
+        for entry in entries.flatten() {
+            let ctrl = entry.path().join("power/control");
+            if ctrl.exists() {
+                let _ = fs::write(ctrl, "auto\n");
+            }
+        }
+    }
 }
 
 static SLEEP_BLOCKED_RFKILL: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
@@ -2344,7 +2354,7 @@ fn main() {
 
         loop {
             let is_sleeping = is_sleeping_charger.load(Ordering::SeqCst);
-            let sleep_dur = if is_sleeping { 5000 } else { 500 };
+            let sleep_dur = if is_sleeping { 10000 } else { 500 };
             thread::sleep(Duration::from_millis(sleep_dur));
             counter += 1;
 
