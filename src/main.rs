@@ -588,7 +588,9 @@ fn rebind_touchscreen() {
 }
 
 fn enter_kernel_suspend() -> bool {
-    fs::write("/sys/power/state", "mem\n").is_ok()
+    // Kernel s2idle on this MSM8916 build cannot be woken by pm8941_pwrkey;
+    // stay in optimized userspace/cpuidle sleep (powersave 200MHz + rfkill block + poll(-1)).
+    false
 }
 
 // =========================================================================
