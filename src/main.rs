@@ -571,6 +571,15 @@ fn enter_sleep_power_state() {
     }
 }
 
+fn ensure_display_blanked() {
+    let dpms_path = "/sys/class/drm/card0-DSI-1/dpms";
+    if let Ok(state) = fs::read_to_string(dpms_path) {
+        if state.trim() != "Off" {
+            let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
+        }
+    }
+}
+
 fn exit_sleep_power_state() {
     let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
     let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "400000\n");
@@ -2417,6 +2426,7 @@ fn main() {
     loop {
         // Sleep state handling: wait on condvar indefinitely with zero CPU usage
         if is_sleeping.load(Ordering::SeqCst) {
+            ensure_display_blanked();
             let (lock, cvar) = &*wakeup;
             if let Ok(mut flag) = lock.lock() {
                 while is_sleeping.load(Ordering::SeqCst) && !*flag {
