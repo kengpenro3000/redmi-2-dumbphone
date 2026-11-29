@@ -536,6 +536,46 @@ fn apply_cpu_optimizations() {
     let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
 }
 
+static SLEEP_BLOCKED_RFKILL: std::sync::OnceLock<Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
+
+fn enter_sleep_power_state() {
+    let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "powersave\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "200000\n");
+
+    // Soft-block any currently active rfkill radios (Wi-Fi, Bluetooth) during sleep
+    let store = SLEEP_BLOCKED_RFKILL.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut saved) = store.lock() {
+        if let Ok(entries) = fs::read_dir("/sys/class/rfkill") {
+            for entry in entries.flatten() {
+                let soft_path = entry.path().join("soft");
+                if let Ok(val) = fs::read_to_string(&soft_path) {
+                    if val.trim() == "0" {
+                        if fs::write(&soft_path, "1\n").is_ok() && !saved.contains(&soft_path) {
+                            saved.push(soft_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn exit_sleep_power_state() {
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "schedutil\n");
+    let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
+    let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
+
+    // Restore rfkill radios that were active prior to sleep
+    if let Some(store) = SLEEP_BLOCKED_RFKILL.get() {
+        if let Ok(mut saved) = store.lock() {
+            for soft_path in saved.drain(..) {
+                let _ = fs::write(soft_path, "0\n");
+            }
+        }
+    }
+}
+
 // =========================================================================
 // DISPLAY POWER & SLEEP MANAGER
 // =========================================================================
@@ -559,14 +599,12 @@ impl DisplayPowerManager {
             }
             b.set_brightness(0);
         }
-        let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
-        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "200000\n");
+        enter_sleep_power_state();
         self.is_sleeping = true;
     }
 
     fn wake(&mut self, bl: &mut Option<BacklightManager>) {
-        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
-        let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
+        exit_sleep_power_state();
         let target = self.saved_brightness.max(25);
         if let Some(ref mut b) = bl {
             b.set_brightness(target);
@@ -629,11 +667,12 @@ fn spawn_input_listener(
         );
 
         loop {
+            let poll_timeout_ms = if is_sleeping.load(Ordering::SeqCst) { -1 } else { 50 };
             let ret = unsafe {
                 libc::poll(
                     poll_fds_copy.as_mut_ptr(),
                     poll_fds_copy.len() as libc::nfds_t,
-                    50,
+                    poll_timeout_ms,
                 )
             };
 
@@ -1349,7 +1388,7 @@ impl RawTerminal {
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
-        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
+        exit_sleep_power_state();
         print!("\x1b[?25h\x1b[?1049l\x1b[0m\r\n");
         stdout().flush().ok();
         unsafe {
@@ -1397,8 +1436,7 @@ fn check_stdin_keys(
 
                     // If sleeping: any key in stdin wakes up!
                     if is_sleeping.load(Ordering::SeqCst) {
-                        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "998400\n");
-                        let _ = fs::write("/sys/class/graphics/fb0/blank", "0\n");
+                        exit_sleep_power_state();
                         if let Ok(mut lock) = bl.lock() {
                             if let Some(ref mut b) = *lock {
                                 b.set_brightness(b.current.max(25));
@@ -1439,13 +1477,12 @@ fn check_stdin_keys(
 
                     // 'p' or 'P': toggle sleep mode
                     if c == b'p' || c == b'P' {
-                        let _ = fs::write("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "200000\n");
-                        let _ = fs::write("/sys/class/graphics/fb0/blank", "4\n");
                         if let Ok(mut lock) = bl.lock() {
                             if let Some(ref mut b) = *lock {
                                 b.set_brightness(0);
                             }
                         }
+                        enter_sleep_power_state();
                         is_sleeping.store(true, Ordering::SeqCst);
                         let (lock, cvar) = &**wakeup;
                         if let Ok(mut flag) = lock.lock() {
@@ -2226,7 +2263,7 @@ fn main() {
 
         loop {
             let is_sleeping = is_sleeping_charger.load(Ordering::SeqCst);
-            let sleep_dur = if is_sleeping { 1000 } else { 500 };
+            let sleep_dur = if is_sleeping { 5000 } else { 500 };
             thread::sleep(Duration::from_millis(sleep_dur));
             counter += 1;
 
@@ -2248,13 +2285,15 @@ fn main() {
                 if let Ok(mut lock) = bat_shared_clone.write() {
                     *lock = new_info;
                 }
-                let (lock, cvar) = &*wakeup_clone;
-                if let Ok(mut flag) = lock.lock() {
-                    *flag = true;
-                    cvar.notify_one();
+                if !is_sleeping {
+                    let (lock, cvar) = &*wakeup_clone;
+                    if let Ok(mut flag) = lock.lock() {
+                        *flag = true;
+                        cvar.notify_one();
+                    }
                 }
-            } else if counter >= 6 {
-                // Every ~3 seconds: poll battery status and level
+            } else if !is_sleeping && counter >= 6 {
+                // Every ~3 seconds while awake: poll battery status and level
                 counter = 0;
                 let new_info = read_battery_info(&bat_path);
                 let capacity_changed = new_info.capacity != prev_info.capacity;
